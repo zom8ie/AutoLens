@@ -96,6 +96,15 @@ public class RoadTest {
     check(first.firstSeen == 100);
     check(gap.update(List.of(), 360, false).isEmpty());
     check(gap.update(List.of(a), 410, false).get(0) == first);
+    check(dashboard(new Box(0f, .65f, 1f, 1f)));
+    check(!dashboard(new Box(.1f, .5f, .9f, .95f)));
+    check(!dashboard(new Box(0f, .1f, 1f, 1f)));
+    check(ocrCoordinate(300, 100, 300, 900) == 200);
+    check(ocrCoordinate(0, 100, 300, 900) == 100);
+    check(ocrCoordinate(900, 100, 300, 900) == 400);
+    check(ocrCoordinate(45, 0, 90, 90) == 45);
+    check(ocrOrder(true, 2000) < ocrOrder(false, 0));
+    check(ocrOrder(true, 1000) < ocrOrder(true, 2000));
     System.out.println("OK: " + n);
   }
 }

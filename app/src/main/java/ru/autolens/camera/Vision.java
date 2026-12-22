@@ -48,6 +48,10 @@ final class Vision implements AutoCloseable {
   private List<Result> textTargets = Collections.emptyList();
   private long textStarted;
   private int textWidth, textHeight;
+  private Rect textRegion;
+  private int textInputWidth, textInputHeight;
+  private final Map<Integer, Long> textChecked = new HashMap<>();
+  private boolean readFullFrame = true;
   private Track target;
   private String targetNumber;
   final Tracker tracker = new Tracker();
@@ -55,6 +59,8 @@ final class Vision implements AutoCloseable {
   private final Bitmap patch = Bitmap.createBitmap(224, 224, Bitmap.Config.ARGB_8888);
   private final Paint resample = new Paint(Paint.FILTER_BITMAP_FLAG);
   private final int[] pixels = new int[320 * 320];
+  private final int[] appearancePixels = new int[224 * 224];
+  private final Paint appearancePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
   private final ByteBuffer input = buffer(320 * 320 * 3), rgb = buffer(224 * 224 * 3 * 4);
   private final float[][][] boxes = new float[1][25][4];
   private final float[][] classes = new float[1][25],
@@ -186,7 +192,10 @@ final class Vision implements AutoCloseable {
               (region.top + rect.t * h) / im.getHeight(),
               (region.left + rect.r * w) / im.getWidth(),
               (region.top + rect.b * h) / im.getHeight());
-      if (rect.r - rect.l < .055f || rect.b - rect.t < .032f || rect.area() < .0035f) continue;
+      if (rect.r - rect.l < .055f
+          || rect.b - rect.t < .032f
+          || rect.area() < .0035f
+          || dashboard(rect)) continue;
       boolean duplicate = false;
       for (Box prev : found)
         if (rect.overlap(prev) > .45f) {
@@ -221,11 +230,11 @@ final class Vision implements AutoCloseable {
     Rect src =
         new Rect(
             Math.round(b.l * w), Math.round(b.t * h), Math.round(b.r * w), Math.round(b.b * h));
-    new Canvas(patch).drawBitmap(im, src, new Rect(0, 0, 224, 224), resample);
-    patch.getPixels(pixels, 0, 224, 0, 0, 224, 224);
+    new Canvas(patch).drawBitmap(im, src, new Rect(0, 0, 224, 224), appearancePaint);
+    patch.getPixels(appearancePixels, 0, 224, 0, 0, 224, 224);
     rgb.rewind();
     for (int i = 0; i < 224 * 224; i++) {
-      int p = pixels[i];
+      int p = appearancePixels[i];
       rgb.putFloat(((p >> 16) & 255) / 127.5f - 1)
           .putFloat(((p >> 8) & 255) / 127.5f - 1)
           .putFloat((p & 255) / 127.5f - 1);
@@ -375,7 +384,15 @@ final class Vision implements AutoCloseable {
   }
 
   private void applyPlates(
-      Text text, List<Result> targets, List<Track> visible, int width, int height, boolean photo) {
+      Text text,
+      List<Result> targets,
+      List<Track> visible,
+      int width,
+      int height,
+      boolean photo,
+      Rect region,
+      int inputWidth,
+      int inputHeight) {
     Set<Integer> seen = new HashSet<>();
     List<Text.Line> lines = new ArrayList<>();
     for (Text.TextBlock block : text.getTextBlocks()) lines.addAll(block.getLines());
@@ -401,6 +418,14 @@ final class Vision implements AutoCloseable {
         }
       }
       if (value.isEmpty() || r == null) continue;
+      if (region != null) {
+        r =
+            new Rect(
+                ocrCoordinate(r.left, region.left, region.width(), inputWidth),
+                ocrCoordinate(r.top, region.top, region.height(), inputHeight),
+                ocrCoordinate(r.right, region.left, region.width(), inputWidth),
+                ocrCoordinate(r.bottom, region.top, region.height(), inputHeight));
+      }
       float px = r.exactCenterX() / width, py = r.exactCenterY() / height;
       Result hit = null;
       float best = Float.MAX_VALUE;
@@ -430,8 +455,19 @@ final class Vision implements AutoCloseable {
 
   private void updatePlates(Bitmap image, List<Track> visible, long now, boolean photo) {
     if (pendingText != null && pendingText.isComplete()) {
-      if (!photo && pendingText.isSuccessful() && now - textStarted < 1250)
-        applyPlates(pendingText.getResult(), textTargets, visible, textWidth, textHeight, false);
+      if (!photo
+          && pendingText.isSuccessful()
+          && SystemClock.elapsedRealtime() - textStarted < 2000)
+        applyPlates(
+            pendingText.getResult(),
+            textTargets,
+            visible,
+            textWidth,
+            textHeight,
+            false,
+            textRegion,
+            textInputWidth,
+            textInputHeight);
       ocrFailed = !pendingText.isSuccessful();
       pendingText = null;
       textTargets = Collections.emptyList();
@@ -440,7 +476,7 @@ final class Vision implements AutoCloseable {
     for (Track track : visible) {
       if (track.misses == 0
           && (photo || track.number.isEmpty())
-          && (track.box.r - track.box.l) * image.getWidth() >= 95) snapshots.add(new Result(track));
+          && (track.box.r - track.box.l) * image.getWidth() >= 60) snapshots.add(new Result(track));
     }
     if (snapshots.isEmpty() || (!photo && (pendingText != null || now - lastRead < 750))) return;
     if (photo) {
@@ -448,16 +484,53 @@ final class Vision implements AutoCloseable {
         Text text =
             Tasks.await(reader.process(InputImage.fromBitmap(image, 0)), 4, TimeUnit.SECONDS);
         ocrFailed = false;
-        applyPlates(text, snapshots, visible, image.getWidth(), image.getHeight(), true);
+        applyPlates(
+            text, snapshots, visible, image.getWidth(), image.getHeight(), true, null, 0, 0);
       } catch (Exception e) {
         ocrFailed = true;
       }
     } else {
-      lastRead = textStarted = now;
+      lastRead = now;
+      textStarted = SystemClock.elapsedRealtime();
       textWidth = image.getWidth();
       textHeight = image.getHeight();
-      textTargets = snapshots;
-      pendingText = reader.process(InputImage.fromBitmap(image, 0));
+      if (readFullFrame) {
+        readFullFrame = false;
+        textRegion = null;
+        textInputWidth = textWidth;
+        textInputHeight = textHeight;
+        textTargets = snapshots;
+        pendingText = reader.process(InputImage.fromBitmap(image, 0));
+        return;
+      }
+      readFullFrame = true;
+      Set<Integer> ids = new HashSet<>();
+      for (Track t : visible) ids.add(t.id);
+      textChecked.keySet().retainAll(ids);
+      Set<Integer> candidates = new HashSet<>();
+      for (Track track : visible)
+        if (track.plateVotes == 1 && !track.pending.isEmpty() && track.number.isEmpty())
+          candidates.add(track.id);
+      snapshots.sort(
+          Comparator.comparingLong(
+              t -> ocrOrder(candidates.contains(t.id), textChecked.getOrDefault(t.id, 0L))));
+      Result chosen = snapshots.get(0);
+      textChecked.put(chosen.id, now);
+      Box b = chosen.box;
+      int l = Math.max(0, Math.round(b.l * textWidth)),
+          t = Math.max(0, Math.round(b.t * textHeight));
+      int r = Math.min(textWidth, Math.round(b.r * textWidth)),
+          bottom = Math.min(textHeight, Math.round(b.b * textHeight));
+      if (r <= l || bottom <= t) return;
+      textRegion = new Rect(l, t, r, bottom);
+      float scale = Math.min(3f, Math.max(1f, 800f / (r - l)));
+      textInputWidth = Math.round((r - l) * scale);
+      textInputHeight = Math.round((bottom - t) * scale);
+      Bitmap crop = Bitmap.createBitmap(textInputWidth, textInputHeight, Bitmap.Config.ARGB_8888);
+      new Canvas(crop)
+          .drawBitmap(image, textRegion, new Rect(0, 0, textInputWidth, textInputHeight), resample);
+      textTargets = Collections.singletonList(chosen);
+      pendingText = reader.process(InputImage.fromBitmap(crop, 0));
     }
   }
 

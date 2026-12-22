@@ -54,6 +54,20 @@ final class Road {
     return b.toString();
   }
 
+  static int ocrCoordinate(int position, int offset, int size, int inputSize) {
+    if (inputSize <= 0) throw new IllegalArgumentException("Размер изображения");
+    return Math.round(offset + position * (size / (float) inputSize));
+  }
+
+  static long ocrOrder(boolean candidate, long lastSeen) {
+    return candidate ? lastSeen - Long.MAX_VALUE / 2 : lastSeen;
+  }
+
+  // Отбрасываем область, закрывающую почти всю ширину и низ кадра.
+  static boolean dashboard(Box b) {
+    return b.l < .04f && b.r > .96f && b.b > .96f && b.t > .45f && b.area() > .20f;
+  }
+
   static class Box {
     float l, t, r, b;
 

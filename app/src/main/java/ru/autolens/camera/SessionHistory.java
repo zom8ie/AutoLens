@@ -23,6 +23,12 @@ final class SessionHistory {
   private final Activity activity;
   private AlertDialog current;
   private final SessionStore store;
+
+  interface Editor {
+    void edit(SessionStore.Saved session, SessionIndex.Entry entry, Runnable refresh);
+  }
+
+  private final Editor editor;
   private final LruCache<String, Bitmap> images =
       new LruCache<String, Bitmap>(8 * 1024 * 1024) {
         @Override
@@ -31,13 +37,14 @@ final class SessionHistory {
         }
       };
 
-  private SessionHistory(Activity activity, SessionStore store) {
+  private SessionHistory(Activity activity, SessionStore store, Editor editor) {
     this.activity = activity;
     this.store = store;
+    this.editor = editor;
   }
 
-  static void show(Activity activity, SessionStore store) {
-    new SessionHistory(activity, store).sessions();
+  static void show(Activity activity, SessionStore store, Editor editor) {
+    new SessionHistory(activity, store, editor).sessions();
   }
 
   private boolean available() {
@@ -226,7 +233,17 @@ final class SessionHistory {
         new AlertDialog.Builder(activity)
             .setTitle("Автомобиль")
             .setView(scroll)
-            .setPositiveButton("Назад", (d, w) -> d.dismiss());
+            .setPositiveButton("Назад", (d, w) -> d.dismiss())
+            .setNegativeButton(
+                "Исправить и обучить",
+                (d, w) ->
+                    editor.edit(
+                        session,
+                        entry,
+                        () -> {
+                          if (current != null) current.dismiss();
+                          sessions();
+                        }));
     List<SessionIndex.Entry> options = new java.util.ArrayList<>();
     for (SessionIndex.Entry other : session.entries)
       if (other != entry

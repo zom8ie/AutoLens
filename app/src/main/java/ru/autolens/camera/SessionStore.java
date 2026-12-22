@@ -1,5 +1,6 @@
 package ru.autolens.camera;
 
+import android.content.ContentResolver;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -7,6 +8,8 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -25,6 +28,8 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -38,7 +43,7 @@ final class SessionStore {
   private Run active;
   private boolean closed;
   private int pending;
-  private long lastOffer;
+  private long lastOffer, lastDiagnostic;
 
   private static final class Run {
     final Saved saved = new Saved(UUID.randomUUID().toString(), System.currentTimeMillis());
@@ -93,7 +98,7 @@ final class SessionStore {
     if (closed || active != null) return;
     Run run = new Run();
     active = run;
-    lastOffer = 0;
+    lastOffer = lastDiagnostic = 0;
     io.execute(
         () -> {
           try {
@@ -128,6 +133,64 @@ final class SessionStore {
             fail(run, e);
           }
         });
+  }
+
+  synchronized void offer(
+      Bitmap frame, List<Vision.Result> cars, long duration, boolean ocrFailed) {
+    if (active == null || closed) return;
+    Run run = active;
+    long now = SystemClock.elapsedRealtime();
+    if (now - lastDiagnostic >= 1000) {
+      lastDiagnostic = now;
+      final int frameWidth = frame.getWidth(), frameHeight = frame.getHeight();
+      io.execute(
+          () -> {
+            if (run.failed) return;
+            try {
+              File diag = new File(directory(run.saved.id), "diagnostics.csv");
+              boolean header = !diag.exists();
+              try (FileOutputStream out = new FileOutputStream(diag, true)) {
+                if (header)
+                  out.write(
+                      ("версия,устройство,android,время,ширина,высота,анализ_мс,машин,с_моделью,с_номером,ошибка_ocr\n")
+                          .getBytes(StandardCharsets.UTF_8));
+                int models = 0, plates = 0;
+                for (Vision.Result c : cars) {
+                  if (c.spec != null) models++;
+                  if (!c.plate.isEmpty()) plates++;
+                }
+                String device =
+                    (Build.MANUFACTURER + " " + Build.MODEL).replaceAll("[^A-Za-z0-9 _.-]", "_");
+                String row =
+                    "0.9.0,"
+                        + device
+                        + ","
+                        + Build.VERSION.SDK_INT
+                        + ","
+                        + System.currentTimeMillis()
+                        + ","
+                        + frameWidth
+                        + ","
+                        + frameHeight
+                        + ","
+                        + duration
+                        + ","
+                        + cars.size()
+                        + ","
+                        + models
+                        + ","
+                        + plates
+                        + ","
+                        + ocrFailed
+                        + "\n";
+                out.write(row.getBytes(StandardCharsets.UTF_8));
+              }
+            } catch (IOException e) {
+              android.util.Log.w("AutoLens", "Не удалось записать диагностику", e);
+            }
+          });
+    }
+    offer(frame, cars, false);
   }
 
   // Передавайте кадр и список одного прохода анализа. Кадр нельзя recycle() до обработки.
@@ -445,6 +508,33 @@ final class SessionStore {
         });
   }
 
+  synchronized void correct(
+      Saved session, int id, Road.Spec spec, String plate, Consumer<Boolean> done) {
+    if (closed) {
+      done.accept(false);
+      return;
+    }
+    io.execute(
+        () -> {
+          try {
+            Saved latest = read(directory(session.id));
+            SessionIndex.Entry match = null;
+            for (SessionIndex.Entry item : latest.entries) if (item.id == id) match = item;
+            if (match == null) throw new IOException("Карточка не найдена");
+            match.model = spec.model;
+            match.hp = spec.hp;
+            match.drive = spec.drive;
+            match.plate = plate;
+            match.confirmed = true;
+            writeIndex(latest, latest.entries);
+            main.post(() -> done.accept(true));
+          } catch (Exception e) {
+            android.util.Log.w("AutoLens", "Ошибка сохранения исправления", e);
+            main.post(() -> done.accept(false));
+          }
+        });
+  }
+
   synchronized void thumbnail(Saved session, SessionIndex.Entry entry, Consumer<Bitmap> callback) {
     if (closed) return;
     io.execute(
@@ -471,7 +561,9 @@ final class SessionStore {
             File[] files = dir.listFiles();
             if (files == null) throw new IOException("Каталог недоступен");
             for (File file : files) {
-              if (file.isFile() && file.getName().matches("index\\.(json|tmp)|[0-9]+\\.(jpg|tmp)"))
+              if (file.isFile()
+                  && file.getName()
+                      .matches("index\\.(json|tmp)|[0-9]+\\.(jpg|tmp)|diagnostics\\.csv"))
                 Files.delete(file.toPath());
             }
             Files.delete(dir.toPath());
@@ -479,6 +571,62 @@ final class SessionStore {
             error("Не удалось удалить сессию.");
           }
           main.post(done);
+        });
+  }
+
+  synchronized void export(Uri uri, ContentResolver resolver, Consumer<Boolean> done) {
+    if (closed || active != null) {
+      done.accept(false);
+      return;
+    }
+    io.execute(
+        () -> {
+          boolean ok = false;
+          try (java.io.OutputStream stream = resolver.openOutputStream(uri, "w")) {
+            if (stream == null) throw new IOException("Файл недоступен");
+            try (ZipOutputStream zip = new ZipOutputStream(stream)) {
+              File[] dirs = root.listFiles();
+              if (dirs != null)
+                for (File dir : dirs) {
+                  if (!dir.isDirectory()) continue;
+                  try {
+                    directory(dir.getName());
+                  } catch (IllegalArgumentException e) {
+                    continue;
+                  }
+                  Saved saved;
+                  try {
+                    saved = read(dir);
+                  } catch (IOException | JSONException | IllegalArgumentException e) {
+                    android.util.Log.w("AutoLens", "Не удалось прочитать сессию для экспорта", e);
+                    throw new IOException("Повреждённая сессия", e);
+                  }
+                  ArrayList<File> files = new ArrayList<>();
+                  files.add(new File(dir, "index.json"));
+                  File diagnostic = new File(dir, "diagnostics.csv");
+                  if (diagnostic.isFile()) files.add(diagnostic);
+                  for (SessionIndex.Entry entry : saved.entries) {
+                    File image = new File(dir, entry.id + ".jpg");
+                    if (!image.isFile()) throw new IOException("Отсутствует фото в сессии");
+                    files.add(image);
+                  }
+                  for (File f : files) {
+                    zip.putNextEntry(new ZipEntry(dir.getName() + "/" + f.getName()));
+                    try (java.io.InputStream in = new java.io.FileInputStream(f)) {
+                      byte[] buffer = new byte[32768];
+                      int n;
+                      while ((n = in.read(buffer)) != -1) zip.write(buffer, 0, n);
+                    }
+                    zip.closeEntry();
+                  }
+                }
+            }
+            ok = true;
+          } catch (Exception e) {
+            android.util.Log.w("AutoLens", "Ошибка экспорта", e);
+          }
+          boolean result = ok;
+          main.post(() -> done.accept(result));
         });
   }
 

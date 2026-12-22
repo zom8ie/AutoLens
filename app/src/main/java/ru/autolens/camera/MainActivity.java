@@ -28,6 +28,7 @@ import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
 
+@androidx.camera.camera2.interop.ExperimentalCamera2Interop
 public final class MainActivity extends ComponentActivity {
   private static final int MINT = 0xff70e5bb, INK = 0xff0c141f, LIGHT = 0xffe6edf6;
   private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -35,6 +36,9 @@ public final class MainActivity extends ComponentActivity {
   private volatile boolean still, dead;
   private volatile int epoch;
   private long lastFrame;
+  private float touchX, touchY;
+  private boolean focusTap, distantFocus;
+  private int focusEpoch;
   private final Handler uiHandler = new Handler(Looper.getMainLooper());
   private Runnable queuedFrame;
   private PreviewView preview;
@@ -101,6 +105,18 @@ public final class MainActivity extends ComponentActivity {
           new ActivityResultContracts.GetContent(),
           uri -> {
             if (uri != null) openImage(uri);
+          });
+  private final ActivityResultLauncher<String> sessionExport =
+      registerForActivityResult(
+          new ActivityResultContracts.CreateDocument("application/zip"),
+          uri -> {
+            if (uri != null)
+              sessions.export(
+                  uri,
+                  getContentResolver(),
+                  ok -> {
+                    if (!dead) toast(ok ? "Архив сохранён" : "Не удалось сохранить архив");
+                  });
           });
   private final ActivityResultLauncher<String> save =
       registerForActivityResult(
@@ -218,7 +234,8 @@ public final class MainActivity extends ComponentActivity {
     record = button("● Запись", true, this::toggleRecording);
     freeze = button("Пауза", false, this::toggle);
     tools.addView(record);
-    tools.addView(button("Сессии", false, () -> SessionHistory.show(this, sessions)));
+    tools.addView(
+        button("Сессии", false, () -> SessionHistory.show(this, sessions, this::editSession)));
     tools.addView(freeze);
     tools.addView(button("Ещё", false, this::more));
     root.addView(tools, -1, dp(56));
@@ -246,6 +263,22 @@ public final class MainActivity extends ComponentActivity {
     overlay.setOnTouchListener(
         (v, e) -> {
           pinch.onTouchEvent(e);
+          switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+              touchX = e.getX();
+              touchY = e.getY();
+              focusTap = true;
+              break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+            case MotionEvent.ACTION_CANCEL:
+              focusTap = false;
+              break;
+            case MotionEvent.ACTION_UP:
+              if (focusTap && Math.hypot(e.getX() - touchX, e.getY() - touchY) < dp(14))
+                focusAt(e.getX(), e.getY());
+              focusTap = false;
+              break;
+          }
           return false;
         });
     worker.execute(
@@ -295,7 +328,14 @@ public final class MainActivity extends ComponentActivity {
     new AlertDialog.Builder(this)
         .setTitle("АвтоЛинза")
         .setItems(
-            new String[] {"Все машины в кадре", "Открыть фото", "Отчёт и CSV", "Справка"},
+            new String[] {
+              "Все машины в кадре",
+              "Открыть фото",
+              "Отчёт и CSV",
+              "Справка",
+              distantFocus ? "Включить автофокус" : "Фокус вдаль",
+              "Экспорт сессий и диагностики"
+            },
             (d, i) -> {
               switch (i) {
                 case 0:
@@ -334,6 +374,24 @@ public final class MainActivity extends ComponentActivity {
                   break;
                 case 3:
                   help();
+                  break;
+                case 4:
+                  setDistantFocus(!distantFocus);
+                  break;
+                case 5:
+                  if (sessions.isRecording()) {
+                    toast("Сначала остановите запись");
+                    break;
+                  }
+                  new AlertDialog.Builder(this)
+                      .setTitle("Экспорт сессий")
+                      .setMessage(
+                          "Архив содержит фотографии автомобилей, номера и диагностику. Отправляйте"
+                              + " его только тем, кому доверяете.")
+                      .setNegativeButton("Отмена", null)
+                      .setPositiveButton(
+                          "Сохранить архив", (a, b) -> sessionExport.launch("АвтоЛинза-сессии.zip"))
+                      .show();
                   break;
               }
             })
@@ -463,6 +521,112 @@ public final class MainActivity extends ComponentActivity {
         selected == null ? -1 : selected.id);
   }
 
+  private void setDistantFocus(boolean enabled) {
+    androidx.camera.core.Camera current = camera;
+    if (still || current == null) {
+      toast("Сначала включите камеру");
+      return;
+    }
+    try {
+      var info = androidx.camera.camera2.interop.Camera2CameraInfo.from(current.getCameraInfo());
+      Float distance =
+          info.getCameraCharacteristic(
+              android.hardware.camera2.CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+      int[] modes =
+          info.getCameraCharacteristic(
+              android.hardware.camera2.CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+      boolean off = false;
+      if (modes != null)
+        for (int mode : modes)
+          if (mode == android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_OFF) off = true;
+      if (enabled && (distance == null || distance <= 0 || !off)) {
+        toast("Фокус вдаль недоступен на этой камере");
+        return;
+      }
+      var control =
+          androidx.camera.camera2.interop.Camera2CameraControl.from(current.getCameraControl());
+      ListenableFuture<Void> change;
+      if (enabled) {
+        current.getCameraControl().cancelFocusAndMetering();
+        var options =
+            new androidx.camera.camera2.interop.CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(
+                    android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE,
+                    android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_OFF)
+                .setCaptureRequestOption(
+                    android.hardware.camera2.CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
+                .build();
+        change = control.setCaptureRequestOptions(options);
+      } else change = control.clearCaptureRequestOptions();
+      int serial = ++focusEpoch;
+      change.addListener(
+          () -> {
+            if (dead || camera != current || focusEpoch != serial) return;
+            try {
+              change.get();
+              distantFocus = enabled;
+              toast(enabled ? "Фокус вдаль включён" : "Автофокус включён");
+            } catch (Exception ex) {
+              toast("Не удалось изменить фокус");
+            }
+          },
+          getMainExecutor());
+    } catch (IllegalArgumentException | IllegalStateException e) {
+      toast("Управление фокусом недоступно");
+    }
+  }
+
+  private void focusAt(float x, float y) {
+    androidx.camera.core.Camera current = camera;
+    if (still || current == null || preview.getWidth() == 0 || preview.getHeight() == 0) return;
+    if (distantFocus) {
+      toast("Включён фокус вдаль. Переключите его в меню «Ещё»");
+      return;
+    }
+    try {
+      MeteringPoint point = preview.getMeteringPointFactory().createPoint(x, y);
+      FocusMeteringAction afOnly =
+          new FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
+              .setAutoCancelDuration(5, TimeUnit.SECONDS)
+              .build();
+      if (!current.getCameraInfo().isFocusMeteringSupported(afOnly)) {
+        toast("Ручной фокус недоступен на этой камере");
+        return;
+      }
+      FocusMeteringAction action =
+          new FocusMeteringAction.Builder(
+                  point, FocusMeteringAction.FLAG_AF | FocusMeteringAction.FLAG_AE)
+              .setAutoCancelDuration(5, TimeUnit.SECONDS)
+              .build();
+      if (!current.getCameraInfo().isFocusMeteringSupported(action)) {
+        action =
+            new FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
+                .setAutoCancelDuration(5, TimeUnit.SECONDS)
+                .build();
+        if (!current.getCameraInfo().isFocusMeteringSupported(action)) {
+          toast("Ручной фокус недоступен на этой камере");
+          return;
+        }
+      }
+      ListenableFuture<FocusMeteringResult> result =
+          current.getCameraControl().startFocusAndMetering(action);
+      int serial = ++focusEpoch;
+      overlay.focusAt(x, y);
+      result.addListener(
+          () -> {
+            if (dead || camera != current || focusEpoch != serial) return;
+            try {
+              if (!result.get().isFocusSuccessful()) toast("Фокус не найден, попробуйте ещё раз");
+            } catch (Exception ignored) {
+              android.util.Log.d("AutoLens", "Фокусировка отменена");
+            }
+          },
+          getMainExecutor());
+    } catch (IllegalArgumentException | IllegalStateException e) {
+      toast("Не удалось установить фокус");
+    }
+  }
+
   private void startCamera() {
     if (dead || still || vision == null) return;
     if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
@@ -487,7 +651,15 @@ public final class MainActivity extends ComponentActivity {
             provider = ready.get();
             provider.unbindAll();
             int rotation = preview.getDisplay().getRotation();
-            Preview show = new Preview.Builder().setTargetRotation(rotation).build();
+            boolean stable =
+                Preview.getPreviewCapabilities(
+                        provider.getCameraInfo(CameraSelector.DEFAULT_BACK_CAMERA))
+                    .isStabilizationSupported();
+            Preview show =
+                new Preview.Builder()
+                    .setTargetRotation(rotation)
+                    .setPreviewStabilizationEnabled(stable)
+                    .build();
             show.setSurfaceProvider(preview.getSurfaceProvider());
             ImageAnalysis analysis =
                 new ImageAnalysis.Builder()
@@ -511,7 +683,23 @@ public final class MainActivity extends ComponentActivity {
                     .addUseCase(analysis)
                     .setViewPort(vp)
                     .build();
-            camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group);
+            try {
+              camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group);
+            } catch (IllegalArgumentException | IllegalStateException failure) {
+              if (!stable) throw failure;
+              provider.unbindAll();
+              Preview fallback = new Preview.Builder().setTargetRotation(rotation).build();
+              fallback.setSurfaceProvider(preview.getSurfaceProvider());
+              UseCaseGroup basic =
+                  new UseCaseGroup.Builder()
+                      .addUseCase(fallback)
+                      .addUseCase(analysis)
+                      .setViewPort(vp)
+                      .build();
+              camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, basic);
+              android.util.Log.w(
+                  "AutoLens", "Стабилизация недоступна с текущими настройками камеры", failure);
+            }
           } catch (Exception e) {
             status.setText("Камера недоступна");
             guide.setText("Попробуйте фото из галереи");
@@ -544,7 +732,9 @@ public final class MainActivity extends ComponentActivity {
 
   private void scan(Bitmap frame, boolean photo, int token) {
     try {
+      long started = SystemClock.elapsedRealtime();
       List<Result> items = vision.scan(frame, photo);
+      long duration = SystemClock.elapsedRealtime() - started;
       ArrayList<Result> list = new ArrayList<>();
       for (Result item : items) {
         Spec known = lookup(item.plate);
@@ -559,7 +749,8 @@ public final class MainActivity extends ComponentActivity {
             visible = list;
             if (photo) image.setImageBitmap(frame);
             updateSelection();
-            if (!photo && foreground && sessions.isRecording()) sessions.offer(frame, list);
+            if (!photo && foreground && sessions.isRecording())
+              sessions.offer(frame, list, duration, ocrFailed);
             renderOverlay(!photo);
             String caption = (photo ? "Фото · " : "") + list.size() + " в кадре";
             if (!caption.contentEquals(status.getText())) status.setText(caption);
@@ -587,6 +778,8 @@ public final class MainActivity extends ComponentActivity {
     }
     if (provider != null) provider.unbindAll();
     camera = null;
+    focusEpoch++;
+    distantFocus = false;
     updateRecordButton();
     freeze.setText("Камера");
     status.setText("Стоп-кадр");
@@ -719,6 +912,129 @@ public final class MainActivity extends ComponentActivity {
     dialog.show();
   }
 
+  private void editSession(SessionStore.Saved session, SessionIndex.Entry item, Runnable refresh) {
+    if (vision == null) {
+      toast("Модель ещё загружается");
+      return;
+    }
+    LinearLayout form = stack(true);
+    form.setPadding(dp(20), dp(8), dp(20), dp(8));
+    form.addView(
+        text(
+            "Проверьте фото и укажите правильную модель. Пример сохранится на телефоне.",
+            14,
+            LIGHT));
+    EditText number = field(form, "Госномер · необязательно", item.plate);
+    EditText model = field(form, "Модель", item.model);
+    EditText power =
+        field(form, "Мощность в л.с. или диапазон", item.hp.equals("—") ? "" : item.hp);
+    EditText drive = field(form, "Привод", item.drive.equals("—") ? "" : item.drive);
+    model.addTextChangedListener(
+        new android.text.TextWatcher() {
+          public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+          public void onTextChanged(CharSequence s, int start, int before, int count) {
+            power.setText("");
+            drive.setText("");
+          }
+
+          public void afterTextChanged(android.text.Editable e) {}
+        });
+    form.addView(
+        button("Поиск по справочнику", false, () -> chooseCar(model, power, drive)),
+        new LinearLayout.LayoutParams(-1, dp(48)));
+    ScrollView scroll = new ScrollView(this);
+    scroll.addView(form);
+    AlertDialog dialog =
+        new AlertDialog.Builder(this)
+            .setTitle("Исправить машину")
+            .setView(scroll)
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Сохранить и обучить", null)
+            .create();
+    dialog.setOnShowListener(
+        x ->
+            dialog
+                .getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(
+                    v -> {
+                      String name = model.getText().toString().trim();
+                      String hp = power.getText().toString().trim().replace('-', '–');
+                      String axle = drive.getText().toString().trim();
+                      String raw = number.getText().toString().trim(), plate = plate(raw);
+                      if (name.isEmpty()) {
+                        model.setError("Укажите модель");
+                        return;
+                      }
+                      if (!raw.isEmpty() && plate.isEmpty()) {
+                        number.setError("Пример — А123ВС 716");
+                        return;
+                      }
+                      if (!hp.isEmpty()
+                          && (!hp.matches("[1-9][0-9]{0,3}(–[1-9][0-9]{0,3})?") || !valid(hp))) {
+                        power.setError("Например 150 или 150–190");
+                        return;
+                      }
+                      Spec spec =
+                          new Spec(name, hp.isEmpty() ? "—" : hp, axle.isEmpty() ? "—" : axle);
+                      dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+                      sessions.thumbnail(
+                          session,
+                          item,
+                          bitmap -> {
+                            if (bitmap == null) {
+                              toast("Фото недоступно, обучение не выполнено");
+                              dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                              return;
+                            }
+                            sessions.correct(
+                                session,
+                                item.id,
+                                spec,
+                                plate,
+                                ok -> {
+                                  if (!ok) {
+                                    toast("Не удалось сохранить исправление");
+                                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                                    return;
+                                  }
+                                  if (dead || worker.isShutdown()) return;
+                                  try {
+                                    worker.execute(
+                                        () -> {
+                                          try {
+                                            vision.learn(bitmap, new Box(0, 0, 1, 1), spec);
+                                            runOnUiThread(
+                                                () -> {
+                                                  if (!dead) {
+                                                    toast("Исправление и образец сохранены");
+                                                    dialog.dismiss();
+                                                    refresh.run();
+                                                  }
+                                                });
+                                          } catch (Exception e) {
+                                            runOnUiThread(
+                                                () -> {
+                                                  if (!dead) {
+                                                    toast(
+                                                        "Карточка сохранена, но образец не удалось"
+                                                            + " добавить");
+                                                    dialog.dismiss();
+                                                    refresh.run();
+                                                  }
+                                                });
+                                          }
+                                        });
+                                  } catch (RejectedExecutionException ignored) {
+                                    android.util.Log.w(
+                                        "AutoLens", "Образец не сохранён после закрытия экрана");
+                                  }
+                                });
+                          });
+                    }));
+    dialog.show();
+  }
+
   private void edit(Result item) {
     hold();
     AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("Машина в кадре");
@@ -827,7 +1143,7 @@ public final class MainActivity extends ComponentActivity {
                           number.isEmpty() ? runId + "#" + item.id : number,
                           new String[] {s.model, s.hp, number, s.drive});
                       List<Result> next = new ArrayList<>();
-                      for (Result r : visible) next.add(r == item ? new Result(r, s, number) : r);
+                      for (Result r : visible) next.add(r.id == item.id ? new Result(r, s, number) : r);
                       visible = next;
                       if (sessions.isRecording() && recent != null)
                         sessions.offer(recent, next, true);

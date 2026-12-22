@@ -30,7 +30,8 @@ final class Overlay extends View {
   private final float density;
   private final IntConsumer select;
   private int selected = -1, frameWidth, frameHeight, mode;
-  private long lastDraw;
+  private long lastDraw, focusUntil;
+  private float focusX, focusY;
   private boolean live;
   private float downX, downY;
   private boolean single;
@@ -147,9 +148,24 @@ final class Overlay extends View {
         (int) (Color.blue(a) * (1 - fraction) + Color.blue(b) * fraction));
   }
 
+  void focusAt(float x, float y) {
+    focusX = x;
+    focusY = y;
+    focusUntil = SystemClock.uptimeMillis() + 900;
+    invalidate();
+    postInvalidateDelayed(950);
+  }
+
   @Override
   protected void onDraw(Canvas canvas) {
     super.onDraw(canvas);
+    if (SystemClock.uptimeMillis() < focusUntil) {
+      paint.setStyle(Paint.Style.STROKE);
+      paint.setStrokeWidth(2 * density);
+      paint.setColor(0xff70e5bb);
+      canvas.drawCircle(focusX, focusY, 18 * density, paint);
+      paint.setStyle(Paint.Style.FILL);
+    }
     if (frameWidth < 1 || frameHeight < 1 || order.isEmpty()) return;
     float w = getWidth() / density, h = getHeight() / density;
     float scale =
