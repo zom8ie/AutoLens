@@ -1,4 +1,6 @@
 plugins { id 'com.android.application' version '8.11.1' }
+def signingValues = ['AUTOLENS_KEYSTORE_PATH', 'AUTOLENS_KEYSTORE_PASSWORD', 'AUTOLENS_KEY_ALIAS', 'AUTOLENS_KEY_PASSWORD'].collect { System.getenv(it) }
+def signedRelease = signingValues.every { it != null && !it.isEmpty() }
 android {
     namespace 'ru.autolens.camera'
     compileSdk 36
@@ -6,9 +8,20 @@ android {
     defaultConfig {
         minSdk 28
         targetSdk 36
-        versionCode 7
-        versionName '0.7.0'
+        versionCode 8
+        versionName '0.7.1'
         ndk { abiFilters 'arm64-v8a' }
+    }
+    if (signedRelease) {
+        signingConfigs {
+            release {
+                storeFile file(signingValues[0])
+                storePassword signingValues[1]
+                keyAlias signingValues[2]
+                keyPassword signingValues[3]
+            }
+        }
+        buildTypes { release { signingConfig signingConfigs.release } }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
