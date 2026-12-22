@@ -9,6 +9,8 @@ import android.content.*;
 import android.content.pm.PackageManager;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CaptureRequest;
 import android.net.Uri;
 import android.os.*;
 import android.provider.Settings;
@@ -19,6 +21,9 @@ import androidx.activity.ComponentActivity;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.camera.core.*;
+import androidx.camera.camera2.interop.Camera2CameraInfo;
+import androidx.camera.camera2.interop.Camera2Interop;
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
 import androidx.core.view.ViewCompat;
@@ -463,6 +468,7 @@ public final class MainActivity extends ComponentActivity {
         selected == null ? -1 : selected.id);
   }
 
+  @androidx.annotation.OptIn(markerClass = ExperimentalCamera2Interop.class)
   private void startCamera() {
     if (dead || still || vision == null) return;
     if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
@@ -487,9 +493,8 @@ public final class MainActivity extends ComponentActivity {
             provider = ready.get();
             provider.unbindAll();
             int rotation = preview.getDisplay().getRotation();
-            Preview show = new Preview.Builder().setTargetRotation(rotation).build();
-            show.setSurfaceProvider(preview.getSurfaceProvider());
-            ImageAnalysis analysis =
+            Preview.Builder previewBuilder = new Preview.Builder().setTargetRotation(rotation);
+            ImageAnalysis.Builder analysisBuilder =
                 new ImageAnalysis.Builder()
                     .setTargetResolution(
                         preview.getHeight() > preview.getWidth()
@@ -497,8 +502,33 @@ public final class MainActivity extends ComponentActivity {
                             : new Size(1280, 720))
                     .setTargetRotation(rotation)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .build();
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST);
+            // Avoid autofocus hunting on the windscreen or nearby objects. Apply the same
+            // request to both use cases before binding so preview and inference share focus.
+            boolean farFocus = false;
+            List<CameraInfo> cameras =
+                CameraSelector.DEFAULT_BACK_CAMERA.filter(provider.getAvailableCameraInfos());
+            if (!cameras.isEmpty()) {
+              Camera2CameraInfo info = Camera2CameraInfo.from(cameras.get(0));
+              int[] afModes = info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+              Float minDistance = info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+              int[] capabilities = info.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+              if (FarFocus.supportsManualInfinity(minDistance, afModes, capabilities,
+                      CaptureRequest.CONTROL_AF_MODE_OFF, CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)) {
+                new Camera2Interop.Extender<>(previewBuilder)
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, 0.0f);
+                new Camera2Interop.Extender<>(analysisBuilder)
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, 0.0f);
+                farFocus = true;
+              } else if (minDistance != null && minDistance == 0.0f) {
+                farFocus = true; // Fixed-focus camera: no AF hunting is possible.
+              }
+            }
+            Preview show = previewBuilder.build();
+            show.setSurfaceProvider(preview.getSurfaceProvider());
+            ImageAnalysis analysis = analysisBuilder.build();
             analysis.setAnalyzer(worker, proxy -> analyze(proxy, token));
             ViewPort vp = preview.getViewPort();
             if (vp == null) {
@@ -512,6 +542,7 @@ public final class MainActivity extends ComponentActivity {
                     .setViewPort(vp)
                     .build();
             camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group);
+            if (!farFocus) guide.setText("Ручной дальний фокус недоступен на этой камере");
           } catch (Exception e) {
             status.setText("Камера недоступна");
             guide.setText("Попробуйте фото из галереи");
