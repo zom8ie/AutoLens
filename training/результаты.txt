@@ -1,0 +1,54 @@
+train 810 validation 186 classes 44 correct 161 / 186
+0.2 accepted 186 correct 161 wrong 25
+0.25 accepted 186 correct 161 wrong 25
+0.3 accepted 183 correct 158 wrong 25
+0.35 accepted 177 correct 157 wrong 20
+0.4 accepted 169 correct 155 wrong 14
+0.45 accepted 166 correct 153 wrong 13
+0.5 accepted 159 correct 146 wrong 13
+Chery Tiggo 7 Pro 22 6 6
+Chevrolet Cruze 15 5 5
+Chevrolet Lacetti 19 2 2
+Chevrolet Niva 15 2 1
+Daewoo Nexia 16 1 0
+Ford Focus 38 6 5
+Geely Coolray / Belgee X50 45 6 5
+Geely Monjaro 15 5 4
+Haval F7 26 4 4
+Haval Jolion 17 3 3
+Hyundai Creta 13 1 1
+Hyundai Solaris 32 4 4
+Kia Ceed 30 5 5
+Kia Rio 43 6 6
+Lada 2106 11 2 1
+Lada 2107 12 4 3
+Lada 2109 16 3 2
+Lada 2110 17 1 1
+Lada 2112 16 5 3
+Lada 2115 11 2 1
+Lada Granta 46 5 4
+Lada Iskra 23 5 3
+Lada Kalina 62 10 9
+Lada Largus 23 5 5
+Lada Niva Legend 24 4 3
+Lada Niva Travel 24 8 8
+Lada Priora 23 6 5
+Lada Vesta 47 9 9
+Lada XRAY 27 5 4
+Li L9 25 6 6
+Nissan Qashqai 24 6 6
+Renault Duster 27 4 4
+Renault Kaptur 13 2 2
+Renault Logan 20 4 3
+Renault Sandero 11 1 0
+Tenet T4 17 7 5
+Tenet T7 15 1 1
+Volkswagen Passat 16 2 2
+Volkswagen Polo седан 13 3 3
+__other__ 23 5 5
+Škoda Octavia 11 3 2
+Škoda Yeti 19 7 6
+Москвич 3 18 2 1
+УАЗ Патриот 16 3 3
+
+Порог 0.65 и разница 0.18: принято 126, верно 123, ошибки 3. Всего проверено 186.

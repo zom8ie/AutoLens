@@ -1,0 +1,740 @@
+package ru.autolens.camera;
+
+import static ru.autolens.camera.Road.*;
+import static ru.autolens.camera.Vision.Result;
+
+import android.Manifest;
+import android.app.AlertDialog;
+import android.content.*;
+import android.content.pm.PackageManager;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.*;
+import android.provider.Settings;
+import android.util.Size;
+import android.view.*;
+import android.widget.*;
+import androidx.activity.ComponentActivity;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.camera.core.*;
+import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.camera.view.PreviewView;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
+import com.google.common.util.concurrent.ListenableFuture;
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+public final class MainActivity extends ComponentActivity {
+  private static final int MINT = 0xff70e5bb, INK = 0xff0c141f, LIGHT = 0xffe6edf6;
+  private final ExecutorService worker = Executors.newSingleThreadExecutor();
+  private volatile Vision vision;
+  private volatile boolean still, dead;
+  private volatile int epoch;
+  private long lastFrame;
+  private final Handler uiHandler = new Handler(Looper.getMainLooper());
+  private Runnable queuedFrame;
+  private PreviewView preview;
+  private ImageView image;
+  private Overlay overlay;
+  private TextView status, guide;
+  private Button freeze;
+  private ProcessCameraProvider provider;
+  private androidx.camera.core.Camera camera;
+  private Bitmap recent;
+  private List<Result> visible = Collections.emptyList();
+  private SharedPreferences saved;
+
+  public static final class Session extends androidx.lifecycle.ViewModel {
+    final LinkedHashMap<String, String[]> lines = new LinkedHashMap<>();
+  }
+
+  private LinkedHashMap<String, String[]> report;
+  private boolean denied;
+  private final String runId = UUID.randomUUID().toString();
+  private final ActivityResultLauncher<String> ask =
+      registerForActivityResult(
+          new ActivityResultContracts.RequestPermission(),
+          ok -> {
+            denied = !ok;
+            if (ok) startCamera();
+            else {
+              status.setText("Нет доступа к камере");
+              guide.setText("Откройте настройки или выберите фото");
+              freeze.setText("Доступ");
+            }
+          });
+  private final ActivityResultLauncher<String> pick =
+      registerForActivityResult(
+          new ActivityResultContracts.GetContent(),
+          uri -> {
+            if (uri != null) openImage(uri);
+          });
+  private final ActivityResultLauncher<String> save =
+      registerForActivityResult(
+          new ActivityResultContracts.CreateDocument("text/csv"),
+          uri -> {
+            if (uri != null) export(uri);
+          });
+
+  private int dp(int n) {
+    return Math.round(n * getResources().getDisplayMetrics().density);
+  }
+
+  private LinearLayout stack(boolean vertical) {
+    LinearLayout l = new LinearLayout(this);
+    l.setOrientation(vertical ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+    l.setGravity(Gravity.CENTER);
+    return l;
+  }
+
+  private TextView text(String value, float size, int color) {
+    TextView t = new TextView(this);
+    t.setText(value);
+    t.setTextColor(color);
+    t.setTextSize(size);
+    t.setGravity(Gravity.CENTER_VERTICAL);
+    return t;
+  }
+
+  private Button button(String name, boolean primary, Runnable click) {
+    Button b = new Button(this);
+    b.setAllCaps(false);
+    b.setTextSize(13);
+    b.setText(name);
+    b.setTextColor(primary ? INK : LIGHT);
+    b.setMinWidth(0);
+    b.setMinimumWidth(0);
+    b.setPadding(dp(4), 0, dp(4), 0);
+    b.setTypeface(Typeface.DEFAULT_BOLD);
+    GradientDrawable bg = new GradientDrawable();
+    bg.setColor(primary ? MINT : 0xff213044);
+    bg.setCornerRadius(dp(18));
+    b.setBackground(bg);
+    b.setOnClickListener(v -> click.run());
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1);
+    lp.setMargins(dp(3), 0, dp(3), 0);
+    b.setLayoutParams(lp);
+    return b;
+  }
+
+  private void toast(String msg) {
+    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+  }
+
+  @Override
+  public void onCreate(Bundle state) {
+    super.onCreate(state);
+    report = new androidx.lifecycle.ViewModelProvider(this).get(Session.class).lines;
+    saved = getSharedPreferences("cars", MODE_PRIVATE);
+    LinearLayout root = stack(true);
+    root.setBackgroundColor(INK);
+    ViewCompat.setOnApplyWindowInsetsListener(
+        root,
+        (view, insets) -> {
+          androidx.core.graphics.Insets a =
+              insets.getInsets(
+                  WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+          view.setPadding(a.left, a.top, a.right, a.bottom);
+          return insets;
+        });
+    LinearLayout top = stack(false);
+    top.setPadding(dp(15), 0, dp(12), 0);
+    TextView name = text("АвтоЛинза", 20, LIGHT);
+    name.setTypeface(Typeface.DEFAULT_BOLD);
+    status = text("Запуск…", 13, MINT);
+    status.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+    top.addView(name);
+    top.addView(status, new LinearLayout.LayoutParams(0, -1, 1));
+    root.addView(top, -1, dp(46));
+    FrameLayout stage = new FrameLayout(this);
+    stage.setBackgroundColor(Color.BLACK);
+    preview = new PreviewView(this);
+    preview.setImplementationMode(PreviewView.ImplementationMode.PERFORMANCE);
+    preview.setScaleType(PreviewView.ScaleType.FILL_CENTER);
+    image = new ImageView(this);
+    image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+    image.setVisibility(View.GONE);
+    overlay = new Overlay(this, this::edit);
+    stage.addView(preview);
+    stage.addView(image);
+    stage.addView(overlay);
+    root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+    guide = text("Наведите камеру на автомобиль", 13, 0xffcfdae9);
+    guide.setGravity(Gravity.CENTER);
+    root.addView(guide, -1, dp(34));
+    View scale = new View(this);
+    GradientDrawable colors =
+        new GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            new int[] {
+              Overlay.tint(75),
+              Overlay.tint(130),
+              Overlay.tint(185),
+              Overlay.tint(255),
+              Overlay.tint(335),
+              Overlay.tint(450)
+            });
+    colors.setCornerRadius(dp(3));
+    scale.setBackground(colors);
+    LinearLayout.LayoutParams bar = new LinearLayout.LayoutParams(-1, dp(3));
+    bar.setMargins(dp(12), 0, dp(12), dp(9));
+    root.addView(scale, bar);
+    LinearLayout tools = stack(false);
+    tools.setPadding(dp(6), 0, dp(6), dp(10));
+    freeze = button("Пауза", true, this::toggle);
+    tools.addView(freeze);
+    tools.addView(
+        button(
+            "Фото",
+            false,
+            () -> {
+              if (vision != null) pick.launch("image/*");
+            }));
+    tools.addView(button("Отчёт", false, this::showReport));
+    tools.addView(button("Справка", false, this::help));
+    root.addView(tools, -1, dp(58));
+    setContentView(root);
+    ScaleGestureDetector pinch =
+        new ScaleGestureDetector(
+            this,
+            new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+              public boolean onScale(ScaleGestureDetector g) {
+                if (camera != null && !still) {
+                  ZoomState z = camera.getCameraInfo().getZoomState().getValue();
+                  if (z != null)
+                    camera
+                        .getCameraControl()
+                        .setZoomRatio(
+                            Math.min(
+                                z.getMaxZoomRatio(),
+                                Math.max(
+                                    z.getMinZoomRatio(), z.getZoomRatio() * g.getScaleFactor())));
+                }
+                return true;
+              }
+            });
+    overlay.setOnTouchListener(
+        (v, e) -> {
+          pinch.onTouchEvent(e);
+          return false;
+        });
+    worker.execute(
+        () -> {
+          try {
+            vision = new Vision(getApplicationContext());
+            runOnUiThread(
+                () -> {
+                  if (dead) return;
+                  if (checkSelfPermission(Manifest.permission.CAMERA)
+                      == PackageManager.PERMISSION_GRANTED) startCamera();
+                  else ask.launch(Manifest.permission.CAMERA);
+                });
+          } catch (Exception | LinkageError e) {
+            runOnUiThread(
+                () -> {
+                  status.setText("Ошибка модели");
+                  guide.setText(e.getClass().getSimpleName());
+                });
+          }
+        });
+  }
+
+  private void startCamera() {
+    if (dead || still || vision == null) return;
+    if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+      ask.launch(Manifest.permission.CAMERA);
+      return;
+    }
+    denied = false;
+    if (preview.getWidth() == 0 || preview.getHeight() == 0) {
+      preview.postDelayed(this::startCamera, 100);
+      return;
+    }
+    status.setText("Камера");
+    freeze.setText("Пауза");
+    guide.setText("Наведите камеру на автомобиль");
+    int token = ++epoch;
+    worker.execute(() -> vision.tracker.clear());
+    ListenableFuture<ProcessCameraProvider> ready = ProcessCameraProvider.getInstance(this);
+    ready.addListener(
+        () -> {
+          if (dead || still || token != epoch) return;
+          try {
+            provider = ready.get();
+            provider.unbindAll();
+            int rotation = preview.getDisplay().getRotation();
+            Preview show = new Preview.Builder().setTargetRotation(rotation).build();
+            show.setSurfaceProvider(preview.getSurfaceProvider());
+            ImageAnalysis analysis =
+                new ImageAnalysis.Builder()
+                    .setTargetResolution(
+                        preview.getHeight() > preview.getWidth()
+                            ? new Size(720, 1280)
+                            : new Size(1280, 720))
+                    .setTargetRotation(rotation)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build();
+            analysis.setAnalyzer(worker, proxy -> analyze(proxy, token));
+            ViewPort vp = preview.getViewPort();
+            if (vp == null) {
+              preview.postDelayed(this::startCamera, 150);
+              return;
+            }
+            UseCaseGroup group =
+                new UseCaseGroup.Builder()
+                    .addUseCase(show)
+                    .addUseCase(analysis)
+                    .setViewPort(vp)
+                    .build();
+            camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group);
+          } catch (Exception e) {
+            status.setText("Камера недоступна");
+            guide.setText("Попробуйте фото из галереи");
+            freeze.setText("Повтор");
+          }
+        },
+        getMainExecutor());
+  }
+
+  // Анализ выполняется на отдельном потоке, чтобы экран камеры оставался плавным.
+  private void analyze(ImageProxy proxy, int token) {
+    Bitmap frame;
+    try {
+      long now = SystemClock.elapsedRealtime();
+      if (dead || still || token != epoch || now - lastFrame < 70) return;
+      lastFrame = now;
+      Rect r = proxy.getCropRect();
+      Matrix matrix = new Matrix();
+      matrix.postRotate(proxy.getImageInfo().getRotationDegrees());
+      Bitmap raw = proxy.toBitmap();
+      frame = Bitmap.createBitmap(raw, r.left, r.top, r.width(), r.height(), matrix, true);
+    } catch (Exception e) {
+      runOnUiThread(() -> status.setText("Ошибка кадра"));
+      return;
+    } finally {
+      proxy.close();
+    }
+    scan(frame, false, token);
+  }
+
+  private void scan(Bitmap frame, boolean photo, int token) {
+    try {
+      List<Result> items = vision.scan(frame, photo);
+      ArrayList<Result> list = new ArrayList<>();
+      for (Result item : items) {
+        Spec known = lookup(item.plate);
+        list.add(known != null && !item.confirmed ? new Result(item, known, item.plate) : item);
+      }
+      if (queuedFrame != null) uiHandler.removeCallbacks(queuedFrame);
+      boolean ocrFailed = vision.ocrFailed;
+      queuedFrame =
+          () -> {
+            if (dead || epoch != token || still != photo) return;
+            recent = frame;
+            visible = list;
+            if (photo) image.setImageBitmap(frame);
+            overlay.show(list, frame.getWidth(), frame.getHeight(), !photo);
+            String caption = (photo ? "Фото" : "●  Камера") + "   ·   " + list.size() + " авто";
+            if (!caption.contentEquals(status.getText())) status.setText(caption);
+            String instruction =
+                ocrFailed
+                    ? "Не удалось прочитать текст"
+                    : list.isEmpty()
+                        ? "Нужен более крупный вид автомобиля"
+                        : "Нажмите на плашку, чтобы уточнить данные";
+            if (!instruction.contentEquals(guide.getText())) guide.setText(instruction);
+          };
+      uiHandler.post(queuedFrame);
+    } catch (Exception e) {
+      runOnUiThread(
+          () -> {
+            if (epoch == token) {
+              status.setText("Ошибка анализа");
+              guide.setText(e.getClass().getSimpleName());
+            }
+          });
+    }
+  }
+
+  private void hold() {
+    if (still) return;
+    still = true;
+    if (recent != null) {
+      image.setImageBitmap(recent);
+      image.setVisibility(View.VISIBLE);
+      overlay.show(visible, recent.getWidth(), recent.getHeight(), false);
+    }
+    if (provider != null) provider.unbindAll();
+    camera = null;
+    freeze.setText("Камера");
+    status.setText("Стоп-кадр");
+  }
+
+  private void toggle() {
+    if (denied && !still) {
+      startActivity(
+          new Intent(
+              Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+              Uri.parse("package:" + getPackageName())));
+      return;
+    }
+    if (!still && recent != null) {
+      hold();
+      return;
+    }
+    if (vision == null) return;
+    still = false;
+    image.setImageDrawable(null);
+    image.setVisibility(View.GONE);
+    recent = null;
+    visible = Collections.emptyList();
+    overlay.show(visible, 1, 1, false);
+    startCamera();
+  }
+
+  private void openImage(Uri uri) {
+    hold();
+    int token = ++epoch;
+    recent = null;
+    visible = Collections.emptyList();
+    overlay.show(visible, 1, 1, false);
+    image.setImageDrawable(null);
+    image.setVisibility(View.VISIBLE);
+    status.setText("Анализ фото…");
+    guide.setText("Ищу автомобили");
+    worker.execute(
+        () -> {
+          try {
+            Bitmap frame =
+                ImageDecoder.decodeBitmap(
+                    ImageDecoder.createSource(getContentResolver(), uri),
+                    (decoder, info, src) -> {
+                      decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                      int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+                      double factor = Math.min(1, 1800.0 / Math.max(w, h));
+                      decoder.setTargetSize(
+                          Math.max(1, (int) (w * factor)), Math.max(1, (int) (h * factor)));
+                    });
+            scan(frame, true, token);
+          } catch (Exception e) {
+            runOnUiThread(
+                () -> {
+                  if (token == epoch) {
+                    status.setText("Ошибка фото");
+                    guide.setText("Выберите другое изображение");
+                  }
+                });
+          }
+        });
+  }
+
+  private Spec lookup(String plate) {
+    if (plate.isEmpty()) return null;
+    String record = saved.getString(plate, null);
+    if (record == null) return null;
+    String[] parts = record.split("\\n");
+    return parts.length == 3 ? new Spec(parts[0], parts[1], parts[2]) : null;
+  }
+
+  private EditText field(LinearLayout box, String hint, String value) {
+    TextView title = text(hint, 13, 0xffadbfd4);
+    box.addView(title);
+    EditText e = new EditText(this);
+    e.setSingleLine(true);
+    e.setText(value);
+    e.setMinHeight(dp(48));
+    box.addView(e, -1, -2);
+    return e;
+  }
+
+  private void chooseCar(EditText model, EditText power, EditText drive) {
+    LinearLayout body = stack(true);
+    body.setPadding(dp(16), dp(4), dp(16), 0);
+    EditText query = new EditText(this);
+    query.setHint("Марка или модель, например Octavia");
+    query.setSingleLine(true);
+    body.addView(query, -1, dp(54));
+    ListView list = new ListView(this);
+    body.addView(list, -1, dp(360));
+    List<Spec> matches = new ArrayList<>(vision.catalog);
+    ArrayAdapter<Spec> adapter =
+        new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, matches);
+    list.setAdapter(adapter);
+    AlertDialog dialog =
+        new AlertDialog.Builder(this)
+            .setTitle("Справочник")
+            .setView(body)
+            .setNegativeButton("Отмена", null)
+            .create();
+    list.setOnItemClickListener(
+        (v, row, i, id) -> {
+          Spec spec = matches.get(i);
+          model.setText(spec.model);
+          power.setText(spec.power() == 0 ? "" : spec.hp);
+          drive.setText(spec.drive.equals("—") ? "" : spec.drive);
+          dialog.dismiss();
+        });
+    query.addTextChangedListener(
+        new android.text.TextWatcher() {
+          public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+          public void afterTextChanged(android.text.Editable e) {}
+
+          public void onTextChanged(CharSequence s, int start, int before, int count) {
+            String key = searchKey(s.toString());
+            matches.clear();
+            for (Spec spec : vision.catalog) if (spec.key.contains(key)) matches.add(spec);
+            adapter.notifyDataSetChanged();
+            list.setSelection(0);
+            dialog.setTitle(
+                matches.isEmpty()
+                    ? "Введите свою модель в карточке"
+                    : "Найдено · " + matches.size());
+          }
+        });
+    dialog.show();
+  }
+
+  private void edit(Result item) {
+    hold();
+    AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("Машина в кадре");
+    LinearLayout form = stack(true);
+    form.setPadding(dp(20), dp(8), dp(20), dp(8));
+    TextView note =
+        text(
+            item.confirmed
+                ? "Данные введены вручную."
+                : "Данные предварительные. Проверьте номер и версию перед сохранением.",
+            14,
+            0xffdae4f6);
+    form.addView(note, -1, -2);
+    EditText plateText = field(form, "Госномер · необязательно", item.plate);
+    EditText model = field(form, "Модель", item.spec == null ? "" : item.spec.model);
+    EditText power =
+        field(
+            form,
+            "Мощность в л.с. или диапазон",
+            item.spec == null || item.spec.hp.equals("—") ? "" : item.spec.hp);
+    EditText drive =
+        field(
+            form,
+            "Привод",
+            item.spec == null || item.spec.drive.equals("—") ? "" : item.spec.drive);
+    model.addTextChangedListener(
+        new android.text.TextWatcher() {
+          public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+          public void afterTextChanged(android.text.Editable e) {}
+
+          public void onTextChanged(CharSequence s, int start, int before, int count) {
+            power.setText("");
+            drive.setText("");
+          }
+        });
+    Button choose = button("Поиск по справочнику", false, () -> chooseCar(model, power, drive));
+    form.addView(choose, new LinearLayout.LayoutParams(-1, dp(48)));
+    CheckBox remember = new CheckBox(this);
+    remember.setText("Запомнить по номеру на телефоне");
+    remember.setChecked(lookup(item.plate) != null);
+    form.addView(remember, -1, -2);
+    CheckBox learn = new CheckBox(this);
+    learn.setText("Запомнить внешний вид");
+    form.addView(learn, -1, -2);
+    form.addView(
+        text(
+            "Для похожего ракурса. Сохраняются признаки машины без фото и номера.", 13, 0xffadbfd4),
+        -1,
+        -2);
+    ScrollView scroll = new ScrollView(this);
+    scroll.addView(form);
+    AlertDialog dialog =
+        b.setView(scroll)
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("В отчёт", null)
+            .create();
+    dialog.setOnShowListener(
+        x ->
+            dialog
+                .getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(
+                    v -> {
+                      String raw = plateText.getText().toString().trim(), number = plate(raw);
+                      String name = model.getText().toString().trim(),
+                          hp = power.getText().toString().trim().replace('-', '–'),
+                          axle = drive.getText().toString().trim();
+                      if (!raw.isEmpty() && number.isEmpty()) {
+                        plateText.setError("Пример — А123ВС 716");
+                        return;
+                      }
+
+                      if (!hp.isEmpty()
+                          && (!hp.matches("[1-9][0-9]{0,3}(–[1-9][0-9]{0,3})?") || !valid(hp))) {
+                        power.setError("Например 150 или 150–190");
+                        return;
+                      }
+                      if (learn.isChecked() && name.isEmpty()) {
+                        model.setError("Укажите марку и модель");
+                        return;
+                      }
+                      if (remember.isChecked()
+                          && (number.isEmpty()
+                              || name.isEmpty()
+                              || hp.isEmpty()
+                              || axle.isEmpty())) {
+                        toast("Для запоминания заполните все поля");
+                        return;
+                      }
+                      if (name.isEmpty() && number.isEmpty() && hp.isEmpty()) {
+                        toast("Укажите хотя бы номер, модель или мощность");
+                        return;
+                      }
+                      Spec s =
+                          new Spec(
+                              name.isEmpty() ? "Автомобиль" : name,
+                              hp.isEmpty() ? "—" : hp,
+                              axle.isEmpty() ? "Привод неизвестен" : axle);
+                      if (remember.isChecked())
+                        saved
+                            .edit()
+                            .putString(number, s.model + "\n" + s.hp + "\n" + s.drive)
+                            .apply();
+                      else if (!number.isEmpty()) saved.edit().remove(number).apply();
+                      report.put(
+                          number.isEmpty() ? runId + "#" + item.id : number,
+                          new String[] {s.model, s.hp, number, s.drive});
+                      List<Result> next = new ArrayList<>();
+                      for (Result r : visible) next.add(r == item ? new Result(r, s, number) : r);
+                      visible = next;
+                      if (recent != null)
+                        overlay.show(visible, recent.getWidth(), recent.getHeight(), false);
+                      Bitmap example = learn.isChecked() ? recent : null;
+                      worker.execute(
+                          () -> {
+                            vision.correct(item.id, s, number);
+                            if (example != null) vision.learn(example, item.box, s);
+                          });
+                      dialog.dismiss();
+                      toast(example == null ? "Добавлено в отчёт" : "В отчёте и личных образцах");
+                    }));
+    dialog.show();
+  }
+
+  private boolean valid(String s) {
+    String[] a = s.split("–");
+    return a.length == 1 || Integer.parseInt(a[0]) <= Integer.parseInt(a[1]);
+  }
+
+  private void showReport() {
+    StringBuilder msg =
+        new StringBuilder(
+            "В отчёт попадают только отмеченные вами машины. Сохраните CSV до закрытия"
+                + " приложения.\n");
+    for (String[] r : report.values())
+      msg.append("\n")
+          .append(r[0])
+          .append(" · ")
+          .append(r[1])
+          .append(" л.с. · ")
+          .append(r[2])
+          .append("\n")
+          .append(r[3])
+          .append("\n");
+    AlertDialog.Builder d =
+        new AlertDialog.Builder(this)
+            .setTitle("Отчёт · " + report.size())
+            .setMessage(msg.toString())
+            .setNegativeButton("Закрыть", null);
+    if (!report.isEmpty())
+      d.setPositiveButton("Сохранить CSV", (a, k) -> save.launch("Автомобили.csv"));
+    d.show();
+  }
+
+  private String cell(String s) {
+    String clean = s.replace('\n', ' ').replace('\r', ' ').trim();
+    if (clean.matches("^[=+@-].*")) clean = "'" + clean;
+    return "\"" + clean.replace("\"", "\"\"") + "\"";
+  }
+
+  private void export(Uri uri) {
+    try (Writer w = new OutputStreamWriter(getContentResolver().openOutputStream(uri), "UTF-8")) {
+      w.write("\ufeffМашина;Мощность в л.с.;Номер;Привод\r\n");
+      for (String[] row : report.values())
+        w.write(
+            cell(row[0]) + ";" + cell(row[1]) + ";" + cell(row[2]) + ";" + cell(row[3]) + "\r\n");
+      w.flush();
+      toast("Отчёт сохранён");
+    } catch (Exception e) {
+      toast("Не удалось сохранить файл");
+    }
+  }
+
+  private void help() {
+    new AlertDialog.Builder(this)
+        .setTitle("Как пользоваться")
+        .setMessage(
+            "Наведите камеру на машину или выберите фото. Для увеличения раздвиньте пальцы."
+                + " Работайте с телефона на стоянке или с пассажирского места.\n\n"
+                + "Знак ? означает предварительную оценку. Сеть знает 896 вариантов от 76 марок."
+                + " Добавлены 43 группы моделей российского рынка. Привод и мощность зависят от"
+                + " версии. Чем зеленее цвет, тем выше середина диапазона. Серый — данных нет.\n\n"
+                + "Нажмите на машину или плашку, чтобы уточнить модель, проверить номер и добавить"
+                + " строку в отчёт. Кнопка «Камера» возобновит просмотр.\n\n"
+                + "Кадры не записываются. Номера обычного российского формата могут читаться с"
+                + " ошибками. Данные запоминаются на устройстве только по вашей отметке."
+                + " Сохранённых машин — "
+                + saved.getAll().size()
+                + ". Личных образцов — "
+                + (vision == null ? 0 : vision.sampleCount)
+                + " из 128. Новые заменяют самые старые.\n\n"
+                + "AutoVision 5.13.0 · для некоммерческого использования.\n"
+                + "Required Notice: Copyright (c) 2026 AutoVision / Bogdan Moldovan\n"
+                + "https://polyformproject.org/licenses/noncommercial/1.0.0/")
+        .setPositiveButton("Понятно", null)
+        .setNegativeButton(
+            "Забыть образцы",
+            (d, k) -> {
+              if (vision != null)
+                new AlertDialog.Builder(this)
+                    .setMessage("Удалить все ваши образцы внешности? Номера сохранятся.")
+                    .setNegativeButton("Отмена", null)
+                    .setPositiveButton("Удалить", (x, j) -> worker.execute(vision::forgetExamples))
+                    .show();
+            })
+        .setNeutralButton(
+            "Забыть номера",
+            (d, k) ->
+                new AlertDialog.Builder(this)
+                    .setMessage("Удалить все сохранённые привязки машин к номерам?")
+                    .setNegativeButton("Нет", null)
+                    .setPositiveButton("Удалить", (x, j) -> saved.edit().clear().apply())
+                    .show())
+        .show();
+  }
+
+  @Override
+  protected void onResume() {
+    super.onResume();
+    if (denied
+        && !still
+        && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+      startCamera();
+  }
+
+  @Override
+  protected void onDestroy() {
+    dead = true;
+    epoch++;
+    if (provider != null) provider.unbindAll();
+    worker.execute(
+        () -> {
+          if (vision != null) vision.close();
+        });
+    worker.shutdown();
+    super.onDestroy();
+  }
+}

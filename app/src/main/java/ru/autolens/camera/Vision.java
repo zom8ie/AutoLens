@@ -1,0 +1,529 @@
+package ru.autolens.camera;
+
+import static ru.autolens.camera.Road.*;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.res.AssetFileDescriptor;
+import android.graphics.*;
+import android.os.SystemClock;
+import android.util.Base64;
+import com.google.android.gms.tasks.Task;
+import com.google.android.gms.tasks.Tasks;
+import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.text.*;
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
+import java.io.*;
+import java.nio.*;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+import org.json.*;
+import org.tensorflow.lite.Interpreter;
+
+final class Vision implements AutoCloseable {
+  private final Interpreter detector, appearance;
+  private final TextRecognizer reader;
+  final List<Spec> catalog = new ArrayList<>(), labels = new ArrayList<>();
+  final List<float[]> examples = new ArrayList<>();
+  private final List<Spec> generations = new ArrayList<>();
+  private final List<Spec> russian = new ArrayList<>();
+  private final float[][] trainedFeatures = new float[1][1280];
+  private final float[][] trainedWeights = new float[44][1280];
+  private final List<Spec> personal = new ArrayList<>();
+  private final List<float[]> samples = new ArrayList<>();
+  private final SharedPreferences memory;
+  volatile int sampleCount;
+  private final Interpreter wide;
+  private final Bitmap square = Bitmap.createBitmap(384, 384, Bitmap.Config.ARGB_8888);
+  private final int[] colors = new int[384 * 384];
+  private final ByteBuffer normalized = buffer(384 * 384 * 3 * 4);
+  private final float[][] logits = new float[1][897];
+  private final ExecutorService classifier = Executors.newSingleThreadExecutor();
+  private Future<Prediction> inFlight;
+  private long predictionStarted;
+  private Task<Text> pendingText;
+  private List<Result> textTargets = Collections.emptyList();
+  private long textStarted;
+  private int textWidth, textHeight;
+  private Track target;
+  private String targetNumber;
+  final Tracker tracker = new Tracker();
+  private final Bitmap small = Bitmap.createBitmap(320, 320, Bitmap.Config.ARGB_8888);
+  private final Bitmap patch = Bitmap.createBitmap(224, 224, Bitmap.Config.ARGB_8888);
+  private final Paint resample = new Paint(Paint.FILTER_BITMAP_FLAG);
+  private final int[] pixels = new int[320 * 320];
+  private final ByteBuffer input = buffer(320 * 320 * 3), rgb = buffer(224 * 224 * 3 * 4);
+  private final float[][][] boxes = new float[1][25][4];
+  private final float[][] classes = new float[1][25],
+      conf = new float[1][25],
+      embedding = new float[1][1024];
+  private final float[] count = new float[1];
+  private long lastRead, previous;
+  volatile boolean ocrFailed;
+
+  private static ByteBuffer buffer(int n) {
+    return ByteBuffer.allocateDirect(n).order(ByteOrder.nativeOrder());
+  }
+
+  private byte[] load(Context c, String path) throws IOException {
+    try (InputStream s = c.getAssets().open(path);
+        ByteArrayOutputStream o = new ByteArrayOutputStream()) {
+      byte[] buf = new byte[32768];
+      int n;
+      while ((n = s.read(buf)) != -1) o.write(buf, 0, n);
+      return o.toByteArray();
+    }
+  }
+
+  private Interpreter model(Context c, String path) throws IOException {
+    // Читаем несжатую модель прямо из APK без второй копии в памяти.
+    try (AssetFileDescriptor fd = c.getAssets().openFd(path);
+        FileInputStream in = new FileInputStream(fd.getFileDescriptor())) {
+      MappedByteBuffer b =
+          in.getChannel().map(FileChannel.MapMode.READ_ONLY, fd.getStartOffset(), fd.getLength());
+      return new Interpreter(b, new Interpreter.Options().setNumThreads(2));
+    }
+  }
+
+  private void readCatalog(Context context, String file, List<Spec> list) throws Exception {
+    JSONArray rows = new JSONArray(new String(load(context, file), StandardCharsets.UTF_8));
+    for (int i = 0; i < rows.length(); i++) {
+      JSONArray row = rows.getJSONArray(i);
+      list.add(new Spec(row.getString(0), row.getString(1), row.getString(2)));
+    }
+  }
+
+  Vision(Context context) throws Exception {
+    detector = model(context, "vehicles.tflite");
+    appearance = model(context, "appearance.tflite");
+    wide = model(context, "car_classifier.tflite");
+    readCatalog(context, "catalog.json", catalog);
+    readCatalog(context, "recognition.json", generations);
+    if (generations.size() != 896 || wide.getOutputTensor(0).shape()[1] != 897)
+      throw new IOException("Несовместимый список моделей");
+    readCatalog(context, "russia.json", russian);
+    if (russian.size() != 44 || wide.getOutputTensor(1).shape()[1] != 1280)
+      throw new IOException("Несовместимая модель");
+    byte[] dataWeights = load(context, "russia.bin");
+    if (dataWeights.length != 44 * 1280 * 4) throw new IOException("Неверные веса");
+    ByteBuffer weightBuffer = ByteBuffer.wrap(dataWeights).order(ByteOrder.LITTLE_ENDIAN);
+    for (float[] row : trainedWeights)
+      for (int j = 0; j < row.length; j++) row[j] = weightBuffer.getFloat();
+    memory = context.getSharedPreferences("examples_v1", Context.MODE_PRIVATE);
+    restoreExamples();
+    byte[] data = load(context, "examples.dat");
+    for (int i = 0; i < data.length; i += 1025) {
+      labels.add(catalog.get(data[i] & 255));
+      float[] vec = new float[1024];
+      for (int j = 0; j < 1024; j++) vec[j] = data[i + 1 + j];
+      examples.add(unit(vec));
+    }
+    Set<String> names = new HashSet<>();
+    List<Spec> options = new ArrayList<>();
+    readCatalog(context, "reference.json", options);
+    for (Spec spec : catalog) names.add(spec.key);
+    for (Spec spec : generations) if (names.add(spec.key)) catalog.add(spec);
+    for (Spec spec : russian)
+      if (!spec.model.equals("__other__") && names.add(spec.key)) catalog.add(spec);
+    for (Spec spec : options) if (names.add(spec.key)) catalog.add(spec);
+    catalog.sort(Comparator.comparing(s -> s.model, String.CASE_INSENSITIVE_ORDER));
+    reader = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+  }
+
+  // Подгоняем кадр или его часть под вход сети. Возвращаем рамки в координатах всего кадра.
+  private void detectRegion(Bitmap im, Rect region, List<Box> found) {
+    int w = region.width(), h = region.height();
+    float ratio = Math.min(1.38f, Math.max(1 / 1.38f, w / (float) h));
+    float dx = 160 * (1 - Math.min(1, w / (h * ratio))),
+        dy = 160 * (1 - Math.min(1, h * ratio / w));
+    Canvas c = new Canvas(small);
+    c.drawColor(0xff7f7f7f);
+    c.drawBitmap(im, region, new RectF(dx, dy, 320 - dx, 320 - dy), resample);
+    small.getPixels(pixels, 0, 320, 0, 0, 320, 320);
+    input.rewind();
+    for (int p : pixels) input.put((byte) (p >> 16)).put((byte) (p >> 8)).put((byte) p);
+    input.rewind();
+    Map<Integer, Object> output = new HashMap<>();
+    output.put(0, boxes);
+    output.put(1, classes);
+    output.put(2, conf);
+    output.put(3, count);
+    detector.runForMultipleInputsOutputs(new Object[] {input}, output);
+    for (int i = 0; i < Math.min(25, (int) count[0]); i++) {
+      int id = (int) classes[0][i];
+      if ((id != 2 && id != 7) || conf[0][i] < .34f) continue;
+      float[] b = boxes[0][i];
+      Box rect =
+          new Box(
+              Math.max(0, (b[1] * 320 - dx) / (320 - 2 * dx)),
+              Math.max(0, (b[0] * 320 - dy) / (320 - 2 * dy)),
+              Math.min(1, (b[3] * 320 - dx) / (320 - 2 * dx)),
+              Math.min(1, (b[2] * 320 - dy) / (320 - 2 * dy)));
+      if ((region.top > 0 && rect.t < .015f) || (region.bottom < im.getHeight() && rect.b > .985f))
+        continue;
+      rect =
+          new Box(
+              (region.left + rect.l * w) / im.getWidth(),
+              (region.top + rect.t * h) / im.getHeight(),
+              (region.left + rect.r * w) / im.getWidth(),
+              (region.top + rect.b * h) / im.getHeight());
+      if (rect.r - rect.l < .055f || rect.b - rect.t < .032f || rect.area() < .0035f) continue;
+      boolean duplicate = false;
+      for (Box prev : found)
+        if (rect.overlap(prev) > .45f) {
+          duplicate = true;
+          break;
+        }
+      if (!duplicate) found.add(rect);
+    }
+  }
+
+  private boolean lowerRegion;
+
+  private List<Box> detect(Bitmap image, boolean photo) {
+    int w = image.getWidth(), h = image.getHeight();
+    ArrayList<Box> found = new ArrayList<>();
+    detectRegion(image, new Rect(0, 0, w, h), found);
+    if (found.size() <= 2 && h >= w) {
+      int height = Math.round(h * .66f);
+      // На дальнем плане проверяем увеличенную часть кадра.
+      if (photo || !lowerRegion) detectRegion(image, new Rect(0, 0, w, height), found);
+      if (photo || lowerRegion) detectRegion(image, new Rect(0, h - height, w, h), found);
+      lowerRegion = !lowerRegion;
+    }
+    found.sort((a, b) -> Float.compare(b.area(), a.area()));
+    return new ArrayList<>(found.subList(0, Math.min(7, found.size())));
+  }
+
+  // Из каждой машины получаем 1024 числа, описывающих внешний вид.
+  // Сам снимок для поиска по образцам хранить не требуется.
+  private synchronized float[] extract(Bitmap im, Box b) {
+    int w = im.getWidth(), h = im.getHeight();
+    Rect src =
+        new Rect(
+            Math.round(b.l * w), Math.round(b.t * h), Math.round(b.r * w), Math.round(b.b * h));
+    new Canvas(patch).drawBitmap(im, src, new Rect(0, 0, 224, 224), resample);
+    patch.getPixels(pixels, 0, 224, 0, 0, 224, 224);
+    rgb.rewind();
+    for (int i = 0; i < 224 * 224; i++) {
+      int p = pixels[i];
+      rgb.putFloat(((p >> 16) & 255) / 127.5f - 1)
+          .putFloat(((p >> 8) & 255) / 127.5f - 1)
+          .putFloat((p & 255) / 127.5f - 1);
+    }
+    rgb.rewind();
+    appearance.run(rgb, embedding);
+    return unit(embedding[0].clone());
+  }
+
+  // Для личных образцов сохраняем только признаки и введённые характеристики.
+  // Они не содержат отдельного поля с госномером.
+  private void restoreExamples() {
+    try {
+      JSONArray rows = new JSONArray(memory.getString("items", "[]"));
+      for (int i = 0; i < rows.length() && i < 128; i++) {
+        JSONArray row = rows.getJSONArray(i);
+        byte[] raw = Base64.decode(row.getString(3), Base64.NO_WRAP);
+        if (raw.length != 1024) continue;
+        float[] vec = new float[1024];
+        for (int j = 0; j < vec.length; j++) vec[j] = raw[j];
+        personal.add(new Spec(row.getString(0), row.getString(1), row.getString(2)));
+        samples.add(unit(vec));
+      }
+    } catch (JSONException | IllegalArgumentException ignored) {
+    }
+    sampleCount = samples.size();
+  }
+
+  void forgetExamples() {
+    personal.clear();
+    samples.clear();
+    sampleCount = 0;
+    memory.edit().clear().apply();
+  }
+
+  void learn(Bitmap frame, Box box, Spec s) {
+    float[] vec = extract(frame, box);
+    for (int i = samples.size() - 1; i >= 0; i--)
+      if (dot(vec, samples.get(i)) > .985f) {
+        samples.remove(i);
+        personal.remove(i);
+      }
+    samples.add(0, vec);
+    personal.add(0, s);
+    if (samples.size() > 128) {
+      samples.remove(128);
+      personal.remove(128);
+    }
+    sampleCount = samples.size();
+    JSONArray rows = new JSONArray();
+    for (int i = 0; i < samples.size(); i++) {
+      Spec item = personal.get(i);
+      byte[] raw = new byte[1024];
+      for (int j = 0; j < raw.length; j++) raw[j] = (byte) Math.round(samples.get(i)[j] * 127);
+      rows.put(
+          new JSONArray()
+              .put(item.model)
+              .put(item.hp)
+              .put(item.drive)
+              .put(Base64.encodeToString(raw, Base64.NO_WRAP)));
+    }
+    memory.edit().putString("items", rows.toString()).apply();
+  }
+
+  // Квадрат вокруг машины оставляет в кадре весь кузов без растяжения.
+  private Prediction classify(Bitmap im, Box b) {
+    int w = im.getWidth(), h = im.getHeight();
+    int size = Math.min(Math.min(w, h), Math.round(Math.max((b.r - b.l) * w, (b.b - b.t) * h)));
+    int x = Math.max(0, Math.min(w - size, Math.round(b.x() * w - size / 2f)));
+    int y = Math.max(0, Math.min(h - size, Math.round(b.y() * h - size / 2f)));
+    new Canvas(square)
+        .drawBitmap(im, new Rect(x, y, x + size, y + size), new Rect(0, 0, 384, 384), resample);
+    square.getPixels(colors, 0, 384, 0, 0, 384, 384);
+    normalized.rewind();
+    for (int p : colors) {
+      normalized
+          .putFloat((((p >> 16) & 255) / 255f - .485f) / .229f)
+          .putFloat((((p >> 8) & 255) / 255f - .456f) / .224f)
+          .putFloat(((p & 255) / 255f - .406f) / .225f);
+    }
+    normalized.rewind();
+    Map<Integer, Object> output = new HashMap<>();
+    output.put(0, logits);
+    output.put(1, trainedFeatures);
+    wide.runForMultipleInputsOutputs(new Object[] {normalized}, output);
+    float[] feature = unit(trainedFeatures[0]);
+    float top = -Float.MAX_VALUE, second = -Float.MAX_VALUE;
+    int match = -1;
+    for (int i = 0; i < russian.size(); i++) {
+      float score = dot(feature, trainedWeights[i]);
+      if (score > top) {
+        second = top;
+        top = score;
+        match = i;
+      } else if (score > second) second = score;
+    }
+    if (match >= 0
+        && top >= .65f
+        && top - second >= .18f
+        && !russian.get(match).model.equals("__other__"))
+      return new Prediction(russian.get(match), top >= .80f && top - second >= .25f);
+    int index = prediction(logits[0]);
+    return index < 0
+        ? new Prediction(null, false)
+        : new Prediction(generations.get(index), prediction(logits[0], .90) == index);
+  }
+
+  private record Prediction(Spec spec, boolean certain) {}
+
+  private Prediction identify(
+      Bitmap image, Box box, List<Spec> ownLabels, List<float[]> ownSamples) {
+    float[] vec = extract(image, box);
+    Spec match = compare(vec, ownLabels, ownSamples, .85f);
+    if (match != null) return new Prediction(match, true);
+    match = compare(vec, labels, examples, .82f);
+    if (match != null) return new Prediction(match, true);
+    return classify(image, box);
+  }
+
+  // Отдаём результат только той же машине. Не копим очередь старых кадров.
+  private void finishPrediction(List<Track> visible) {
+    if (inFlight == null || !inFlight.isDone()) return;
+    try {
+      Prediction answer = inFlight.get();
+      if (visible.contains(target)
+          && target.manual == null
+          && targetNumber.equals(target.number)
+          && SystemClock.elapsedRealtime() - predictionStarted <= 1800) {
+        target.see(answer.spec(), false, answer.certain());
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    } catch (ExecutionException e) {
+      android.util.Log.w("AutoLens", "Ошибка классификации", e);
+    } finally {
+      inFlight = null;
+      target = null;
+    }
+  }
+
+  private void applyPlates(
+      Text text, List<Result> targets, List<Track> visible, int width, int height, boolean photo) {
+    Set<Integer> seen = new HashSet<>();
+    List<Text.Line> lines = new ArrayList<>();
+    for (Text.TextBlock block : text.getTextBlocks()) lines.addAll(block.getLines());
+    for (Text.Line line : lines) {
+      String value = plate(line.getText());
+      Rect r = line.getBoundingBox();
+      // Если область прочитана отдельно, берём только соседние цифры справа.
+      if (r != null && value.isEmpty() && line.getText().replace(" ", "").length() == 6) {
+        for (Text.Line part : lines) {
+          Rect right = part.getBoundingBox();
+          if (right == null || !part.getText().matches("[0-9]{2,3}")) continue;
+          int gap = right.left - r.right;
+          if (gap < -.1f * r.width()
+              || gap > .24f * r.width()
+              || Math.abs(right.centerY() - r.centerY()) > .6f * r.height()) continue;
+          String joined = plate(line.getText() + part.getText());
+          if (!joined.isEmpty()) {
+            value = joined;
+            r = new Rect(r);
+            r.union(right);
+            break;
+          }
+        }
+      }
+      if (value.isEmpty() || r == null) continue;
+      float px = r.exactCenterX() / width, py = r.exactCenterY() / height;
+      Result hit = null;
+      float best = Float.MAX_VALUE;
+      for (Result target : targets) {
+        Box b = target.box;
+        if (px < b.l
+            || px > b.r
+            || py < b.t + .21f * (b.b - b.t)
+            || py > b.b
+            || r.width() > .87f * (b.r - b.l) * width) continue;
+        float dist = Math.abs(px - b.x()) / (b.r - b.l) + Math.abs((py - b.t) / (b.b - b.t) - .68f);
+        if (dist < best) {
+          best = dist;
+          hit = target;
+        }
+      }
+      if (hit != null && seen.add(hit.id)) {
+        for (Track track : visible) {
+          if (track.id == hit.id && track.manual == null) {
+            track.read(value, photo);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  private void updatePlates(Bitmap image, List<Track> visible, long now, boolean photo) {
+    if (pendingText != null && pendingText.isComplete()) {
+      if (!photo && pendingText.isSuccessful() && now - textStarted < 1250)
+        applyPlates(pendingText.getResult(), textTargets, visible, textWidth, textHeight, false);
+      ocrFailed = !pendingText.isSuccessful();
+      pendingText = null;
+      textTargets = Collections.emptyList();
+    }
+    List<Result> snapshots = new ArrayList<>();
+    for (Track track : visible) {
+      if (track.misses == 0
+          && (photo || track.number.isEmpty())
+          && (track.box.r - track.box.l) * image.getWidth() >= 95) snapshots.add(new Result(track));
+    }
+    if (snapshots.isEmpty() || (!photo && (pendingText != null || now - lastRead < 750))) return;
+    if (photo) {
+      try {
+        Text text =
+            Tasks.await(reader.process(InputImage.fromBitmap(image, 0)), 4, TimeUnit.SECONDS);
+        ocrFailed = false;
+        applyPlates(text, snapshots, visible, image.getWidth(), image.getHeight(), true);
+      } catch (Exception e) {
+        ocrFailed = true;
+      }
+    } else {
+      lastRead = textStarted = now;
+      textWidth = image.getWidth();
+      textHeight = image.getHeight();
+      textTargets = snapshots;
+      pendingText = reader.process(InputImage.fromBitmap(image, 0));
+    }
+  }
+
+  static final class Result {
+    final Box box;
+    final int id;
+    final String plate;
+    final Spec spec;
+    final boolean confirmed;
+
+    Result(Track t) {
+      box = t.box;
+      id = t.id;
+      plate = t.number;
+      confirmed = t.manual != null;
+      spec = confirmed ? t.manual : t.guess;
+    }
+
+    Result(Result old, Spec s, String p) {
+      box = old.box;
+      id = old.id;
+      plate = p;
+      confirmed = true;
+      spec = s;
+    }
+  }
+
+  List<Result> scan(Bitmap image, boolean photo) {
+    long now = SystemClock.elapsedRealtime();
+    if (photo || now - previous > 1800) tracker.clear();
+    previous = now;
+    List<Track> visible = tracker.update(detect(image, photo), now, photo);
+    finishPrediction(visible);
+    if (photo) {
+      for (Track track : visible) {
+        Prediction answer;
+        try {
+          answer = classifier.submit(() -> identify(image, track.box, personal, samples)).get();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          break;
+        } catch (ExecutionException e) {
+          throw new IllegalStateException("Ошибка классификации фото", e.getCause());
+        }
+        track.see(answer.spec(), true, answer.certain());
+      }
+    } else if (inFlight == null) {
+      Track next =
+          tracker.tracks.stream()
+              .filter(t -> t.misses == 0 && t.manual == null)
+              .filter(t -> (t.box.r - t.box.l) * image.getWidth() >= 46)
+              .filter(t -> now - t.checked >= (t.guess == null ? 280 : 3500))
+              .min(
+                  Comparator.<Track>comparingInt(t -> t.guess == null ? 0 : 1)
+                      .thenComparingLong(t -> t.checked)
+                      .thenComparingDouble(t -> -t.box.area()))
+              .orElse(null);
+      if (next != null) {
+        target = next;
+        targetNumber = next.number;
+        predictionStarted = next.checked = now;
+        Box current = next.box;
+        List<Spec> ownLabels = new ArrayList<>(personal);
+        List<float[]> ownSamples = new ArrayList<>(samples);
+        inFlight = classifier.submit(() -> identify(image, current, ownLabels, ownSamples));
+      }
+    }
+    updatePlates(image, visible, now, photo);
+    List<Result> out = new ArrayList<>();
+    for (Track t : visible) out.add(new Result(t));
+    return out;
+  }
+
+  void correct(int id, Spec s, String number) {
+    for (Track t : tracker.tracks)
+      if (t.id == id) {
+        t.manual = s;
+        t.number = number;
+        t.pending = number;
+        t.plateVotes = 2;
+      }
+  }
+
+  public void close() {
+    classifier.execute(
+        () -> {
+          wide.close();
+          appearance.close();
+        });
+    classifier.shutdown();
+    detector.close();
+    reader.close();
+  }
+}

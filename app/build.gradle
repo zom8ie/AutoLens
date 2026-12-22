@@ -1,0 +1,26 @@
+plugins { id 'com.android.application' version '8.11.1' }
+android {
+    namespace 'ru.autolens.camera'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+    defaultConfig {
+        minSdk 28
+        targetSdk 36
+        versionCode 5
+        versionName '0.5.0'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    androidResources { noCompress += 'tflite' }
+}
+dependencies {
+    implementation 'com.google.ai.edge.litert:litert:1.4.0'
+    implementation 'com.google.mlkit:text-recognition:16.0.1'
+    implementation 'androidx.camera:camera-camera2:1.4.2'
+    implementation 'androidx.camera:camera-lifecycle:1.4.2'
+    implementation 'androidx.camera:camera-view:1.4.2'
+    implementation 'androidx.activity:activity:1.10.1'
+}

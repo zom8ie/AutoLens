@@ -17,9 +17,10 @@ Android-приложение для обнаружения автомобиле�
 
 ## Сборка
 
-Понадобятся JDK 17, Gradle 8.13, Android SDK Platform 36 и Build Tools 36.0.0. Настройте переменные `JAVA_HOME` и `ANDROID_HOME`, затем выполните в папке проекта:
+Понадобятся JDK 17, Gradle 8.13, Android SDK Platform 36 и Build Tools 36.0.0. Настройте переменные `JAVA_HOME` и `ANDROID_HOME`, затем выполните в папке проекта. Первая команда скачивает модель из выпуска и проверяет её контрольную сумму:
 
 ```sh
+sh scripts/get-model.sh
 sh tests/check.sh
 gradle :app:assembleDebug
 ```
