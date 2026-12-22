@@ -1,7 +1,7 @@
 name: Android build
 on:
   push:
-    branches: [main, 'fix/**']
+    branches: [main, 'fix/**', 'test-apk/**']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -27,11 +27,32 @@ jobs:
           gradle-version: '8.13'
       - uses: android-actions/setup-android@v3
       - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
-      - run: sh scripts/get-model.sh && sh tests/check.sh && gradle --no-daemon :app:assembleDebug
+      - run: sh scripts/get-model.sh && sh tests/check.sh && gradle --no-daemon -PsideBySideTest :app:assembleDebug
       - uses: actions/upload-artifact@v4
         with:
           name: AutoLens-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+  test_release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/test-apk/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: AutoLens-debug
+      - name: Publish separate test APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n "s/^[[:space:]]*versionName '\([^']*\)'.*/\1/p" app/build.gradle)
+          test -n "$version"
+          tag="v$version-test-${GITHUB_SHA:0:8}"
+          cp app-debug.apk "AutoLens-$version-test.apk"
+          gh release create "$tag" --target "$GITHUB_SHA" --title "AutoLens $version (test)" --prerelease --latest=false --notes 'Тестовая версия с отдельным идентификатором приложения. Устанавливается рядом с основной версией; не является её обновлением.' "AutoLens-$version-test.apk"
   release:
     if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
     needs: build
@@ -55,7 +76,7 @@ jobs:
           AUTOLENS_KEYSTORE_PASSWORD: ${{ secrets.AUTOLENS_KEYSTORE_PASSWORD }}
           AUTOLENS_KEY_ALIAS: ${{ secrets.AUTOLENS_KEY_ALIAS }}
           AUTOLENS_KEY_PASSWORD: ${{ secrets.AUTOLENS_KEY_PASSWORD }}
-          SIGNER_SHA256: ${{ vars.AUTOLENS_SIGNER_SHA256 }}
+          SIGNER_SHA256: '1c8fc736ace08daaa81d4ff7ed9d830aa659f14f84b38a45778282758e62ac0b'
         run: |
           set -euo pipefail
           : "${KEYSTORE_B64:?Missing signing key}" "${AUTOLENS_KEYSTORE_PASSWORD:?}" "${AUTOLENS_KEY_ALIAS:?}" "${AUTOLENS_KEY_PASSWORD:?}" "${SIGNER_SHA256:?Missing certificate fingerprint}"

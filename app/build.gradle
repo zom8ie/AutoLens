@@ -10,6 +10,7 @@ android {
         targetSdk 36
         versionCode 8
         versionName '0.7.1'
+        manifestPlaceholders = [appLabel: 'АвтоЛинза']
         ndk { abiFilters 'arm64-v8a' }
     }
     if (signedRelease) {
@@ -22,6 +23,14 @@ android {
             }
         }
         buildTypes { release { signingConfig signingConfigs.release } }
+    }
+    if (providers.gradleProperty('sideBySideTest').isPresent()) {
+        buildTypes {
+            debug {
+                applicationIdSuffix '.focus_test'
+                manifestPlaceholders = [appLabel: 'АвтоЛинза Тест']
+            }
+        }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
