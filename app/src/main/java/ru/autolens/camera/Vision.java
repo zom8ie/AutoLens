@@ -554,6 +554,17 @@ final class Vision implements AutoCloseable {
       spec = confirmed ? t.manual : t.guess;
     }
 
+    Result(Result old, Box position) {
+      box = position;
+      observed = old.observed;
+      features = old.features;
+      firstSeen = old.firstSeen;
+      id = old.id;
+      plate = old.plate;
+      confirmed = old.confirmed;
+      spec = old.spec;
+    }
+
     Result(Result old, Spec s, String p) {
       box = old.box;
       observed = old.observed;

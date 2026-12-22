@@ -140,7 +140,7 @@ final class SessionStore {
   }
 
   synchronized void offer(
-      Bitmap frame, List<Vision.Result> cars, long duration, boolean ocrFailed) {
+      Bitmap frame, List<Vision.Result> cars, long duration, boolean ocrFailed, int angle) {
     if (active == null || closed) return;
     Run run = active;
     long now = SystemClock.elapsedRealtime();
@@ -156,7 +156,7 @@ final class SessionStore {
               try (FileOutputStream out = new FileOutputStream(diag, true)) {
                 if (header)
                   out.write(
-                      ("версия,устройство,android,время,ширина,высота,анализ_мс,машин,с_моделью,с_номером,ошибка_ocr\n")
+                      ("версия,устройство,android,время,ширина,высота,анализ_мс,машин,с_моделью,с_номером,ошибка_ocr,поворот_кадра\n")
                           .getBytes(StandardCharsets.UTF_8));
                 int models = 0, plates = 0;
                 for (Vision.Result c : cars) {
@@ -166,7 +166,7 @@ final class SessionStore {
                 String device =
                     (Build.MANUFACTURER + " " + Build.MODEL).replaceAll("[^A-Za-z0-9 _.-]", "_");
                 String row =
-                    "0.9.0,"
+                    "0.11.0,"
                         + device
                         + ","
                         + Build.VERSION.SDK_INT
@@ -186,6 +186,8 @@ final class SessionStore {
                         + plates
                         + ","
                         + ocrFailed
+                        + ","
+                        + angle
                         + "\n";
                 out.write(row.getBytes(StandardCharsets.UTF_8));
               }

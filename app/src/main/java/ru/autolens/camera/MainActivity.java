@@ -39,6 +39,11 @@ public final class MainActivity extends ComponentActivity {
   private ImageAnalysis boundAnalysis;
   private Runnable rotationRestart;
   private int boundRotation = -1;
+  private int physicalRotation = -1, orientationCandidate = -1;
+  private volatile int imageRotation;
+  private int previousImageRotation = -1;
+  private Runnable orientationUpdate;
+  private android.view.OrientationEventListener orientationListener;
   private final android.hardware.display.DisplayManager.DisplayListener displayListener =
       new android.hardware.display.DisplayManager.DisplayListener() {
         public void onDisplayAdded(int id) {}
@@ -47,6 +52,7 @@ public final class MainActivity extends ComponentActivity {
 
         public void onDisplayChanged(int id) {
           android.view.Display display = preview == null ? null : preview.getDisplay();
+          if (display != null && display.getDisplayId() == id) updateImageRotation();
           if (display != null
               && display.getDisplayId() == id
               && boundRotation >= 0
@@ -89,7 +95,9 @@ public final class MainActivity extends ComponentActivity {
   private Button freeze;
   private ProcessCameraProvider provider;
   private androidx.camera.core.Camera camera;
-  private Bitmap recent;
+  private Bitmap recent, recentInference;
+  private int recentRotation;
+  private List<Result> recentRecorded = Collections.emptyList();
   private List<Result> visible = Collections.emptyList();
   private SharedPreferences saved;
 
@@ -261,6 +269,23 @@ public final class MainActivity extends ComponentActivity {
     root.addView(tools, -1, dp(56));
     syncRecording();
     setContentView(root);
+    orientationListener =
+        new android.view.OrientationEventListener(this) {
+          @Override
+          public void onOrientationChanged(int degrees) {
+            int candidate = ImageOrientation.stableSurface(degrees);
+            if (candidate < 0 || candidate == orientationCandidate) return;
+            orientationCandidate = candidate;
+            if (orientationUpdate != null) uiHandler.removeCallbacks(orientationUpdate);
+            orientationUpdate =
+                () -> {
+                  orientationUpdate = null;
+                  physicalRotation = orientationCandidate;
+                  updateImageRotation();
+                };
+            uiHandler.postDelayed(orientationUpdate, 500);
+          }
+        };
     ScaleGestureDetector pinch =
         new ScaleGestureDetector(
             this,
@@ -419,9 +444,13 @@ public final class MainActivity extends ComponentActivity {
         .show();
   }
 
+  private void offerRecent() {
+    if (recentInference != null) sessions.offer(recentInference, recentRecorded, true);
+  }
+
   private void toggleRecording() {
     if (sessions.isRecording()) {
-      if (!still && recent != null) sessions.offer(recent, visible, true);
+      if (!still) offerRecent();
       sessions.stop();
       syncRecording();
       toast("Запись завершена. Результат в «Сессиях»");
@@ -432,7 +461,7 @@ public final class MainActivity extends ComponentActivity {
       }
       stateModel.startTime = SystemClock.elapsedRealtime();
       sessions.start();
-      sessions.offer(recent, visible, true);
+      offerRecent();
       syncRecording();
       toast("Сохраняются карточки машин с миниатюрами");
     }
@@ -647,6 +676,12 @@ public final class MainActivity extends ComponentActivity {
     }
   }
 
+  private void updateImageRotation() {
+    android.view.Display display = preview == null ? null : preview.getDisplay();
+    if (display == null || physicalRotation < 0) return;
+    imageRotation = ImageOrientation.relative(display.getRotation(), physicalRotation);
+  }
+
   // Отвязываем только камеру этого экрана, чтобы не отключить новый экран после поворота.
   private void unbindOwned() {
     if (boundAnalysis != null) boundAnalysis.clearAnalyzer();
@@ -672,6 +707,8 @@ public final class MainActivity extends ComponentActivity {
     if (rotationRestart != null) uiHandler.removeCallbacks(rotationRestart);
     visible = Collections.emptyList();
     recent = null;
+    recentInference = null;
+    recentRecorded = Collections.emptyList();
     selected = null;
     pinned = -1;
     focusEpoch++;
@@ -727,6 +764,7 @@ public final class MainActivity extends ComponentActivity {
               return;
             }
             unbindOwned();
+            updateImageRotation();
             int rotation = preview.getDisplay().getRotation();
             boolean stable =
                 Preview.getPreviewCapabilities(
@@ -819,32 +857,70 @@ public final class MainActivity extends ComponentActivity {
     } finally {
       proxy.close();
     }
-    scan(frame, false, token);
+    int angle = imageRotation;
+    Bitmap inference = frame;
+    try {
+      if (angle != 0) {
+        Matrix rotation = new Matrix();
+        rotation.postRotate(angle);
+        inference =
+            Bitmap.createBitmap(frame, 0, 0, frame.getWidth(), frame.getHeight(), rotation, true);
+      }
+      if (previousImageRotation != angle) {
+        vision.tracker.clear();
+        previousImageRotation = angle;
+      }
+      scan(frame, inference, false, token, angle);
+    } catch (Exception e) {
+      android.util.Log.w("AutoLens", "Ошибка поворота кадра", e);
+      runOnUiThread(
+          () -> {
+            if (!dead && !still && generation.matches(token))
+              status.setText("Ошибка поворота кадра");
+          });
+    }
   }
 
   private void scan(Bitmap frame, boolean photo, int token) {
+    scan(frame, frame, photo, token, 0);
+  }
+
+  private void scan(Bitmap frame, Bitmap inference, boolean photo, int token, int angle) {
     try {
       long started = SystemClock.elapsedRealtime();
-      List<Result> items = vision.scan(frame, photo);
+      List<Result> items = vision.scan(inference, photo);
       long duration = SystemClock.elapsedRealtime() - started;
-      ArrayList<Result> list = new ArrayList<>();
+      ArrayList<Result> list = new ArrayList<>(), recorded = new ArrayList<>();
       for (Result item : items) {
         Spec known = lookup(item.plate);
-        list.add(known != null && !item.confirmed ? new Result(item, known, item.plate) : item);
+        Result result =
+            known != null && !item.confirmed ? new Result(item, known, item.plate) : item;
+        recorded.add(result);
+        list.add(
+            angle == 0
+                ? result
+                : new Result(result, ImageOrientation.rotate(result.box, 360 - angle)));
       }
       if (queuedFrame != null) uiHandler.removeCallbacks(queuedFrame);
       boolean ocrFailed = vision.ocrFailed;
       queuedFrame =
           () -> {
-            if (dead || !generation.matches(token) || still != photo) return;
+            if (dead
+                || !generation.matches(token)
+                || still != photo
+                || (!photo && imageRotation != angle)) return;
             recent = frame;
+            recentInference = inference;
+            recentRecorded = recorded;
+            recentRotation = angle;
             visible = list;
             if (photo) image.setImageBitmap(frame);
             updateSelection();
             if (!photo && foreground && sessions.isRecording())
-              sessions.offer(frame, list, duration, ocrFailed);
+              sessions.offer(inference, recorded, duration, ocrFailed, angle);
             renderOverlay(!photo);
-            String caption = (photo ? "Фото · " : "") + list.size() + " в кадре";
+            String caption =
+                (photo ? "Фото · " : angle == 0 ? "" : "↻ ") + list.size() + " в кадре";
             if (!caption.contentEquals(status.getText())) status.setText(caption);
             if (ocrFailed && list.isEmpty()) guide.setText("Не удалось прочитать текст");
           };
@@ -900,6 +976,8 @@ public final class MainActivity extends ComponentActivity {
     image.setImageDrawable(null);
     image.setVisibility(View.GONE);
     recent = null;
+    recentInference = null;
+    recentRecorded = Collections.emptyList();
     visible = Collections.emptyList();
     updateSelection();
     renderOverlay(false);
@@ -910,6 +988,8 @@ public final class MainActivity extends ComponentActivity {
     hold();
     int token = generation.next();
     recent = null;
+    recentInference = null;
+    recentRecorded = Collections.emptyList();
     visible = Collections.emptyList();
     updateSelection();
     renderOverlay(false);
@@ -1244,15 +1324,21 @@ public final class MainActivity extends ComponentActivity {
                       for (Result r : visible)
                         next.add(r.id == item.id ? new Result(r, s, number) : r);
                       visible = next;
-                      if (sessions.isRecording() && recent != null)
-                        sessions.offer(recent, next, true);
+                      List<Result> corrected = new ArrayList<>();
+                      for (Result r : recentRecorded)
+                        corrected.add(r.id == item.id ? new Result(r, s, number) : r);
+                      recentRecorded = corrected;
+                      if (sessions.isRecording()) offerRecent();
                       updateSelection();
                       renderOverlay(false);
-                      Bitmap example = learn.isChecked() ? recent : null;
+                      Bitmap example = learn.isChecked() ? recentInference : null;
+                      int exampleRotation = recentRotation;
                       worker.execute(
                           () -> {
                             vision.correct(item.id, s, number);
-                            if (example != null) vision.learn(example, item.box, s);
+                            if (example != null)
+                              vision.learn(
+                                  example, ImageOrientation.rotate(item.box, exampleRotation), s);
                           });
                       dialog.dismiss();
                       toast(example == null ? "Добавлено в отчёт" : "В отчёте и личных образцах");
@@ -1373,6 +1459,9 @@ public final class MainActivity extends ComponentActivity {
   protected void onStart() {
     super.onStart();
     foreground = true;
+    updateImageRotation();
+    if (orientationListener != null && orientationListener.canDetectOrientation())
+      orientationListener.enable();
     android.hardware.display.DisplayManager manager =
         (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
     if (manager != null) manager.registerDisplayListener(displayListener, uiHandler);
@@ -1384,11 +1473,17 @@ public final class MainActivity extends ComponentActivity {
   @Override
   protected void onStop() {
     foreground = false;
+    if (orientationListener != null) orientationListener.disable();
+    if (orientationUpdate != null) {
+      uiHandler.removeCallbacks(orientationUpdate);
+      orientationUpdate = null;
+      orientationCandidate = -1;
+    }
     android.hardware.display.DisplayManager manager =
         (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
     if (manager != null) manager.unregisterDisplayListener(displayListener);
     if (!isChangingConfigurations() && sessions.isRecording()) {
-      if (!still && recent != null) sessions.offer(recent, visible, true);
+      if (!still) offerRecent();
       sessions.stop();
       syncRecording();
     }
