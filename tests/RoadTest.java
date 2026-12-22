@@ -90,6 +90,12 @@ public class RoadTest {
     moving.see(other, false, true);
     check(moving.guess == other);
     check(live.update(List.of(), 700, false).isEmpty());
+    Tracker gap = new Tracker();
+    gap.update(List.of(a), 100, false);
+    Track first = gap.update(List.of(a), 180, false).get(0);
+    check(first.firstSeen == 100);
+    check(gap.update(List.of(), 360, false).isEmpty());
+    check(gap.update(List.of(a), 410, false).get(0) == first);
     System.out.println("OK: " + n);
   }
 }

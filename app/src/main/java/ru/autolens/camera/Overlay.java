@@ -4,271 +4,301 @@ import static ru.autolens.camera.Road.Box;
 import static ru.autolens.camera.Vision.Result;
 
 import android.content.Context;
-import android.graphics.*;
-import android.view.*;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.os.SystemClock;
+import android.text.TextPaint;
+import android.text.TextUtils;
+import android.view.MotionEvent;
+import android.view.View;
 import java.util.*;
-import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 final class Overlay extends View {
-  private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-  private final float d;
-  private List<Result> items = Collections.emptyList();
-  private final List<RectF> cards = new ArrayList<>();
-  private final List<RectF> targets = new ArrayList<>();
+  private static final int[] POWERS = {75, 130, 185, 255, 335, 450};
+  private static final int[] COLORS = {
+    0xffff4a59, 0xffff8740, 0xffffd543, 0xffaded50, 0xff23e497, 0xff0fdd7d
+  };
+  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+  private final TextPaint title = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+  private final TextPaint facts = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+  private final TagLayout layout = new TagLayout();
   private final Map<Integer, Position> positions = new HashMap<>();
-  private boolean live, layoutPending;
+  private final ArrayList<Position> order = new ArrayList<>();
+  private final float density;
+  private final IntConsumer select;
+  private int selected = -1, frameWidth, frameHeight, mode;
   private long lastDraw;
-
-  private static final class Position {
-    final RectF box = new RectF(), card = new RectF();
-    final RectF targetBox = new RectF(), targetCard = new RectF();
-    int slot = -1;
-  }
-
-  private int frameW, frameH;
-  private final Consumer<Result> tap;
+  private boolean live;
   private float downX, downY;
   private boolean single;
 
-  Overlay(Context c, Consumer<Result> tap) {
-    super(c);
-    d = getResources().getDisplayMetrics().density;
-    this.tap = tap;
-    setClickable(true);
-    setContentDescription("Автомобили в кадре. Коснитесь плашки для уточнения.");
+  private static final class Position extends TagLayout.Item {
+    final TagLayout.Area target = new TagLayout.Area();
+    Result item;
+    String label = "", extra = "";
+    int color;
+    boolean initialized;
   }
 
-  void show(List<Result> results, int w, int h, boolean animate) {
-    items = results;
-    frameW = w;
-    frameH = h;
+  Overlay(Context context, IntConsumer select) {
+    super(context);
+    density = getResources().getDisplayMetrics().density;
+    float font = Math.min(1.35f, getResources().getConfiguration().fontScale);
+    this.select = select;
+    setClickable(true);
+    setContentDescription("Автомобили в кадре. Коснитесь машины или подписи для уточнения.");
+    paint.setStrokeCap(Paint.Cap.ROUND);
+    title.setTypeface(Typeface.DEFAULT_BOLD);
+    title.setTextSize(13 * font);
+    facts.setTextSize(11.5f * font);
+  }
+
+  void show(List<Result> results, int width, int height, boolean animate, int selection) {
+    selected = selection;
+    frameWidth = width;
+    frameHeight = height;
     live = animate;
-    layoutPending = true;
-    if (items.isEmpty()) positions.clear();
-    cards.clear();
-    targets.clear();
+    order.clear();
+    for (Result item : results) {
+      Position p = positions.computeIfAbsent(item.id, k -> new Position());
+      Result old = p.item;
+      p.item = item;
+      if (old == null
+          || old.spec != item.spec
+          || old.confirmed != item.confirmed
+          || !old.plate.equals(item.plate)) caption(p);
+      order.add(p);
+    }
+    positions.values().retainAll(order);
     invalidate();
   }
 
-  private static boolean approach(RectF current, RectF next, float fraction) {
-    if (Math.max(Math.abs(current.left - next.left), Math.abs(current.top - next.top)) < .6f
-        && Math.max(Math.abs(current.right - next.right), Math.abs(current.bottom - next.bottom))
-            < .6f) {
-      current.set(next);
-      return false;
+  private void caption(Position p) {
+    Result r = p.item;
+    Road.Spec s = r.spec;
+    int power = s == null ? 0 : s.power();
+    p.color = tint(power);
+    p.extra = "";
+    if (s != null) {
+      if (power > 0) p.extra = s.hp + " л.с.";
+      if (!s.drive.isEmpty() && !s.drive.equals("—") && !s.drive.equals("Привод неизвестен"))
+        p.extra =
+            join(
+                p.extra,
+                s.drive
+                    .replace("передний / полный", "перед. / полн.")
+                    .replace("задний / полный", "зад. / полн."));
+      if (!r.plate.isEmpty()) p.extra = join(p.extra, r.plate);
     }
-    current.set(
-        current.left + fraction * (next.left - current.left),
-        current.top + fraction * (next.top - current.top),
-        current.right + fraction * (next.right - current.right),
-        current.bottom + fraction * (next.bottom - current.bottom));
-    return true;
+    float limit = Math.max(60, Math.min(218, getWidth() / density - 28));
+    if (s != null && facts.measureText(p.extra) > limit) {
+      // С длинным перечнем приводов оставляем мощность и читаемый номер.
+      p.extra = power == 0 ? r.plate : s.hp + " л.с.";
+      if (power > 0 && !r.plate.isEmpty()) p.extra = join(p.extra, r.plate);
+    }
+    String prefix = s != null && !r.confirmed ? "? " : "";
+    p.label =
+        prefix
+            + TextUtils.ellipsize(
+                s == null ? r.plate : s.model,
+                title,
+                limit - title.measureText(prefix),
+                TextUtils.TruncateAt.END);
+    p.nameWidth = p.label.isEmpty() ? 0 : title.measureText(p.label) + 18;
+    p.nameHeight = title.getFontSpacing() + 7;
+    p.fullHeight = p.nameHeight + facts.getFontSpacing() + 1;
+    p.fullWidth =
+        p.extra.isEmpty() || facts.measureText(p.extra) > limit
+            ? 0
+            : Math.max(p.nameWidth, facts.measureText(p.extra) + 18);
+  }
+
+  private String join(String left, String right) {
+    return left.isEmpty() ? right : left + " · " + right;
   }
 
   @Override
   protected void onSizeChanged(int w, int h, int oldW, int oldH) {
-    layoutPending = true;
+    for (Position p : order) {
+      p.initialized = false;
+      caption(p);
+    }
+  }
+
+  void mode(int value) {
+    mode = value;
+    invalidate();
   }
 
   static int tint(int hp) {
     if (hp == 0) return 0xffc7d4e4;
-    int[] stops = {75, 130, 185, 255, 335, 450};
-    int[] colors = {0xffff4a59, 0xffff8740, 0xffffd543, 0xffaded50, 0xff23e497, 0xff0fdd7d};
-    int i = 1;
-    while (i < stops.length - 1 && hp > stops[i]) i++;
-    float f = Math.max(0, Math.min(1, (hp - stops[i - 1]) / (float) (stops[i] - stops[i - 1])));
-    int a = colors[i - 1], b = colors[i];
+    int index = 1;
+    while (index < POWERS.length - 1 && hp > POWERS[index]) index++;
+    float fraction =
+        Math.max(
+            0, Math.min(1, (hp - POWERS[index - 1]) / (float) (POWERS[index] - POWERS[index - 1])));
+    int a = COLORS[index - 1], b = COLORS[index];
     return Color.rgb(
-        (int) (Color.red(a) * (1 - f) + Color.red(b) * f),
-        (int) (Color.green(a) * (1 - f) + Color.green(b) * f),
-        (int) (Color.blue(a) * (1 - f) + Color.blue(b) * f));
+        (int) (Color.red(a) * (1 - fraction) + Color.red(b) * fraction),
+        (int) (Color.green(a) * (1 - fraction) + Color.green(b) * fraction),
+        (int) (Color.blue(a) * (1 - fraction) + Color.blue(b) * fraction));
   }
 
-  private void text(
-      Canvas c, String s, float x, float y, float max, float size, int color, boolean bold) {
-    p.setColor(color);
-    p.setTextSize(size * d);
-    p.setTypeface(bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-    float w = p.measureText(s);
-    if (w > max) p.setTextSize(Math.max(9 * d, size * d * max / w));
-    while (s.length() > 3 && p.measureText(s) > max) s = s.substring(0, s.length() - 2) + "…";
-    c.drawText(s, x, y, p);
-  }
-
-  private float clamp(float x, float low, float high) {
-    return Math.max(low, Math.min(x, high));
-  }
-
-  // Для каждой плашки перебираем места над машиной и под ней.
-  // Перекрыть другую подпись хуже, чем немного удлинить линию.
-  private void place(Position position, float x, float y, float w, float h) {
-    float min = Float.MAX_VALUE;
-    int bestSlot = 0;
-    RectF candidate = new RectF();
-    int[] shifts = {0, -1, 1, -2, 2};
-    for (int i = 0; i < 30; i++) {
-      int step = i / 5, shift = shifts[i % 5];
-      float l = clamp(x - w / 2 + shift * (w + 6 * d), 6 * d, getWidth() - w - 6 * d);
-      float top =
-          clamp(
-              y
-                  + (step % 2 == 0
-                      ? -h - 22 * d - step / 2 * (h + 6 * d)
-                      : 22 * d + step / 2 * (h + 6 * d)),
-              5 * d,
-              getHeight() - h - 5 * d);
-      candidate.set(l, top, l + w, top + h);
-      RectF r = candidate;
-      float cost =
-          Math.abs(x - r.centerX()) + .65f * Math.abs(y - r.centerY()) + (top > y ? d * 15 : 0);
-      if (position.slot >= 0 && position.slot != i) cost += 36 * d;
-      for (RectF b : cards) if (RectF.intersects(r, b)) cost += 5000 * d;
-      for (RectF b : targets) if (r.contains(b.centerX(), b.centerY())) cost += 550 * d;
-      if (cost < min) {
-        min = cost;
-        position.targetCard.set(r);
-        bestSlot = i;
-      }
-    }
-    position.slot = bestSlot;
-  }
-
-  protected void onDraw(Canvas c) {
-    super.onDraw(c);
-    cards.clear();
-    targets.clear();
-    if (items.isEmpty() || frameW < 1) return;
-    if (layoutPending) {
-      float xs = getWidth() / (float) frameW, ys = getHeight() / (float) frameH;
-      float scale = live ? Math.max(xs, ys) : Math.min(xs, ys);
-      float w = frameW * scale, h = frameH * scale;
-      float left = (getWidth() - w) / 2, top = (getHeight() - h) / 2;
-      Set<Integer> ids = new HashSet<>();
-      for (Result item : items) {
-        ids.add(item.id);
-        Position position = positions.computeIfAbsent(item.id, id -> new Position());
-        Box b = item.box;
-        position.targetBox.set(left + b.l * w, top + b.t * h, left + b.r * w, top + b.b * h);
-        targets.add(position.targetBox);
-      }
-      positions.keySet().retainAll(ids);
-      float cw = Math.min(166 * d, (getWidth() - 20 * d) / 2), ch = 75 * d;
-      for (Result item : items) {
-        Position position = positions.get(item.id);
-        boolean fresh = position.slot < 0;
-        RectF b = position.targetBox;
-        place(position, b.centerX(), b.top + b.height() * .22f, cw, ch);
-        cards.add(position.targetCard);
-        if (fresh || !live) {
-          position.box.set(b);
-          position.card.set(position.targetCard);
-        }
-      }
-      cards.clear();
-      targets.clear();
-      layoutPending = false;
-    }
-    long now = android.os.SystemClock.uptimeMillis();
-    float fraction = (float) (1 - Math.exp(-clamp(now - lastDraw, 12, 31) / 40));
+  @Override
+  protected void onDraw(Canvas canvas) {
+    super.onDraw(canvas);
+    if (frameWidth < 1 || frameHeight < 1 || order.isEmpty()) return;
+    float w = getWidth() / density, h = getHeight() / density;
+    float scale =
+        live
+            ? Math.max(w / frameWidth, h / frameHeight)
+            : Math.min(w / frameWidth, h / frameHeight);
+    float width = frameWidth * scale, height = frameHeight * scale;
+    long now = SystemClock.uptimeMillis();
+    long elapsed = now - lastDraw;
     lastDraw = now;
     boolean moving = false;
-    for (Result v : items) {
-      Position position = positions.get(v.id);
-      moving |= approach(position.box, position.targetBox, fraction);
-      moving |= approach(position.card, position.targetCard, fraction);
-      RectF b = position.box, card = position.card;
-      float x = b.centerX(), y = b.top + b.height() * .22f;
-      targets.add(b);
-      cards.add(card);
-      int color = tint(v.spec == null ? 0 : v.spec.power());
-      float ax = clamp(x, card.left + 12 * d, card.right - 12 * d),
-          ay = card.centerY() < y ? card.bottom : card.top;
-      p.setColor(0xbb09121f);
-      p.setStrokeWidth(3.1f * d);
-      c.drawLine(ax, ay, x, y, p);
-      c.drawCircle(x, y, 5 * d, p);
-      p.setColor(color);
-      p.setStrokeWidth(1.5f * d);
-      c.drawLine(ax, ay, x, y, p);
-      c.drawCircle(x, y, 3.3f * d, p);
-      p.setStyle(Paint.Style.STROKE);
-      p.setStrokeWidth(1.4f * d);
-      float end = Math.min(14 * d, b.width() * .22f);
-      for (float q : new float[] {b.left, b.right})
-        for (float z : new float[] {b.top, b.bottom}) {
-          c.drawLine(q, z, q + (q == b.left ? end : -end), z, p);
-          c.drawLine(q, z, q, z + (z == b.top ? end : -end), p);
-        }
-      p.setStyle(Paint.Style.FILL);
+    for (int i = 0; i < order.size(); i++) {
+      Position p = order.get(i);
+      Box box = p.item.box;
+      float x = (w - width) / 2 + box.l * width,
+          y = (h - height) / 2 + box.t * height,
+          bw = (box.r - box.l) * width,
+          bh = (box.b - box.t) * height;
+      TagLayout.Area a = p.car, b = p.target;
+      boolean snap = !p.initialized || !live || elapsed > 240;
+      if (snap
+          || Math.abs(x - b.x) > 2
+          || Math.abs(y - b.y) > 2
+          || Math.abs(bw - b.w) > 3
+          || Math.abs(bh - b.h) > 3) b.set(x, y, bw, bh);
+      float delta = Math.max(Math.abs(a.cx() - b.cx()), Math.abs(a.cy() - b.cy()));
+      float spread = Math.max(Math.abs(a.w - b.w), Math.abs(a.h - b.h));
+      if (snap || delta > Math.max(28, b.w * .7f) || Math.max(delta, spread) < .35f) {
+        a.set(b.x, b.y, b.w, b.h);
+      } else {
+        float f =
+            (float) (1 - Math.exp(-Math.max(1, Math.min(40, elapsed)) / (delta > 8 ? 29.0 : 74.0)));
+        a.set(
+            a.x + (b.x - a.x) * f,
+            a.y + (b.y - a.y) * f,
+            a.w + (b.w - a.w) * f,
+            a.h + (b.h - a.h) * f);
+        moving = true;
+      }
+      p.initialized = true;
     }
-    for (int i = 0; i < items.size(); i++) {
-      Result v = items.get(i);
-      RectF r = cards.get(i);
-      float x = r.left + 12 * d, y = r.top, room = r.width() - 19 * d;
-      int color = tint(v.spec == null ? 0 : v.spec.power());
-      p.setColor(0xf0101926);
-      c.drawRoundRect(r, 10 * d, 10 * d, p);
-      p.setColor(color);
-      c.drawRoundRect(r.left + 4 * d, y + 9 * d, r.left + 7 * d, r.bottom - 9 * d, d, d, p);
-      text(
-          c,
-          v.spec == null ? "Авто  ·  " + v.id : (v.confirmed ? "" : "? ") + v.spec.model,
-          x,
-          y + 17 * d,
-          room,
-          13,
-          Color.WHITE,
-          true);
-      text(
-          c,
-          v.spec == null
-              ? "Выбрать модель"
-              : v.spec.power() == 0 ? "Мощность неизвестна" : v.spec.hp + " л.с.",
-          x,
-          y + 36 * d,
-          room,
-          v.spec == null || v.spec.power() == 0 ? 13 : 17,
-          color,
-          true);
-      text(
-          c,
-          v.spec == null || v.spec.drive.equals("—") ? "Привод неизвестен" : v.spec.drive,
-          x,
-          y + 51 * d,
-          room,
-          12,
-          0xffdee7f2,
-          false);
-      text(c, v.plate.isEmpty() ? "№  —" : v.plate, x, y + 67 * d, room, 13, 0xfff3f6fa, true);
+    if (mode == 2) return;
+    canvas.save();
+    canvas.scale(density, density);
+    if (mode == 0) layout.arrange(order, w, h);
+    for (Position p : order) {
+      boolean active = p.item.id == selected;
+      paint.setColor(0x95101a22);
+      paint.setStrokeWidth(active ? 4 : 3);
+      corners(canvas, p.car);
+      paint.setColor(p.color);
+      paint.setAlpha(p.item.observed ? (active ? 255 : 215) : 110);
+      paint.setStrokeWidth(active ? 2.3f : 1.35f);
+      corners(canvas, p.car);
+      if (mode == 0 && p.tag.w > 0) leader(canvas, p);
     }
+    if (mode == 0) for (Position p : order) if (p.tag.w > 0) tag(canvas, p);
+    canvas.restore();
     if (moving) postInvalidateOnAnimation();
   }
 
-  public boolean onTouchEvent(MotionEvent e) {
-    switch (e.getActionMasked()) {
+  private static float clamp(float x, float l, float r) {
+    return Math.min(r, Math.max(l, x));
+  }
+
+  private void leader(Canvas c, Position p) {
+    TagLayout.Area a = p.car, t = p.tag;
+    float x = clamp(a.cx(), t.x + 6, t.right() - 6), y = clamp(a.cy(), t.y, t.bottom());
+    float tx = clamp(x, a.x, a.right()), ty = clamp(y, a.y, a.bottom());
+    paint.setStrokeWidth(2.5f);
+    paint.setColor(0x96101a22);
+    c.drawLine(x, y, tx, ty, paint);
+    paint.setStrokeWidth(1.15f);
+    paint.setColor(p.color);
+    c.drawLine(x, y, tx, ty, paint);
+    c.drawCircle(tx, ty, 2, paint);
+  }
+
+  private void tag(Canvas c, Position p) {
+    TagLayout.Area t = p.tag;
+    paint.setColor(0xe5101b28);
+    c.drawRoundRect(t.x, t.y, t.right(), t.bottom(), 7, 7, paint);
+    paint.setColor(p.color);
+    paint.setStrokeWidth(2.5f);
+    c.drawLine(t.x + 4, t.y + 6, t.x + 4, t.bottom() - 6, paint);
+    title.setColor(Color.WHITE);
+    c.drawText(p.label, t.x + 10, t.y + 3 - title.ascent(), title);
+    if (p.full) {
+      facts.setColor(0xffe6edf6);
+      c.drawText(p.extra, t.x + 10, t.bottom() - 4 - facts.descent(), facts);
+    }
+  }
+
+  private void corners(Canvas c, TagLayout.Area a) {
+    float len = Math.min(12, Math.min(a.w, a.h) * .24f);
+    corner(c, a.x, a.y, len, len);
+    corner(c, a.right(), a.y, -len, len);
+    corner(c, a.x, a.bottom(), len, -len);
+    corner(c, a.right(), a.bottom(), -len, -len);
+  }
+
+  private void corner(Canvas c, float x, float y, float dx, float dy) {
+    c.drawLine(x, y, x + dx, y, paint);
+    c.drawLine(x, y, x, y + dy, paint);
+  }
+
+  private static boolean contains(TagLayout.Area a, float x, float y, float pad) {
+    return x >= a.x - pad && x <= a.right() + pad && y >= a.y - pad && y <= a.bottom() + pad;
+  }
+
+  @Override
+  public boolean onTouchEvent(MotionEvent event) {
+    float x = event.getX() / density, y = event.getY() / density;
+    switch (event.getActionMasked()) {
       case MotionEvent.ACTION_DOWN:
-        downX = e.getX();
-        downY = e.getY();
+        downX = x;
+        downY = y;
         single = true;
         break;
-      case MotionEvent.ACTION_POINTER_DOWN:
       case MotionEvent.ACTION_CANCEL:
+      case MotionEvent.ACTION_POINTER_DOWN:
         single = false;
         break;
       case MotionEvent.ACTION_UP:
-        if (single && Math.hypot(e.getX() - downX, e.getY() - downY) < 14 * d) {
-          performClick();
-          for (List<RectF> boxes : Arrays.asList(cards, targets))
-            for (int i = boxes.size() - 1; i >= 0; i--)
-              if (boxes.get(i).contains(e.getX(), e.getY())) {
-                tap.accept(items.get(i));
-                return true;
-              }
+        if (!single || Math.hypot(x - downX, y - downY) > 14) break;
+        performClick();
+        int chosen = -1;
+        float best = Float.MAX_VALUE;
+        for (Position p : order) {
+          if (!p.initialized) continue;
+          if (mode == 0 && p.tag.w > 0 && contains(p.tag, x, y, 2)) {
+            chosen = p.item.id;
+            break;
+          }
+          TagLayout.Area a = p.car;
+          if (!contains(a, x, y, 10)) continue;
+          float score =
+              contains(a, x, y, 0) ? a.w * a.h : 1e7f + (float) Math.hypot(x - a.cx(), y - a.cy());
+          if (score < best) {
+            best = score;
+            chosen = p.item.id;
+          }
         }
+        if (chosen >= 0) select.accept(chosen);
     }
     return true;
   }
 
+  @Override
   public boolean performClick() {
     super.performClick();
     return true;

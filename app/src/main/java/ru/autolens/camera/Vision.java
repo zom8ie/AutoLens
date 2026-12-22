@@ -30,7 +30,8 @@ final class Vision implements AutoCloseable {
   private final List<Spec> generations = new ArrayList<>();
   private final List<Spec> russian = new ArrayList<>();
   private final float[][] trainedFeatures = new float[1][1280];
-  private final float[][] trainedWeights = new float[44][1280];
+  private final float[][] trainedWeights, distantWeights;
+  private volatile int preferredTrack = -1;
   private final List<Spec> personal = new ArrayList<>();
   private final List<float[]> samples = new ArrayList<>();
   private final SharedPreferences memory;
@@ -104,13 +105,10 @@ final class Vision implements AutoCloseable {
     if (generations.size() != 896 || wide.getOutputTensor(0).shape()[1] != 897)
       throw new IOException("Несовместимый список моделей");
     readCatalog(context, "russia.json", russian);
-    if (russian.size() != 44 || wide.getOutputTensor(1).shape()[1] != 1280)
+    if (russian.isEmpty() || wide.getOutputTensor(1).shape()[1] != trainedFeatures[0].length)
       throw new IOException("Несовместимая модель");
-    byte[] dataWeights = load(context, "russia.bin");
-    if (dataWeights.length != 44 * 1280 * 4) throw new IOException("Неверные веса");
-    ByteBuffer weightBuffer = ByteBuffer.wrap(dataWeights).order(ByteOrder.LITTLE_ENDIAN);
-    for (float[] row : trainedWeights)
-      for (int j = 0; j < row.length; j++) row[j] = weightBuffer.getFloat();
+    trainedWeights = readWeights(context, "russia.bin");
+    distantWeights = readWeights(context, "russia_distant.bin");
     memory = context.getSharedPreferences("examples_v1", Context.MODE_PRIVATE);
     restoreExamples();
     byte[] data = load(context, "examples.dat");
@@ -130,6 +128,25 @@ final class Vision implements AutoCloseable {
     for (Spec spec : options) if (names.add(spec.key)) catalog.add(spec);
     catalog.sort(Comparator.comparing(s -> s.model, String.CASE_INSENSITIVE_ORDER));
     reader = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+  }
+
+  private float[][] readWeights(Context context, String file) throws IOException {
+    int features = trainedFeatures[0].length;
+    float[][] weights = new float[russian.size()][features];
+    byte[] data = load(context, file);
+    if (data.length != russian.size() * features * Float.BYTES)
+      throw new IOException("Неверные веса модели");
+    ByteBuffer input = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+    for (float[] row : weights) for (int j = 0; j < row.length; j++) row[j] = input.getFloat();
+    return weights;
+  }
+
+  int trainedCount() {
+    return russian.size() - 1;
+  }
+
+  void prefer(int trackId) {
+    preferredTrack = trackId;
   }
 
   // Подгоняем кадр или его часть под вход сети. Возвращаем рамки в координатах всего кадра.
@@ -194,7 +211,7 @@ final class Vision implements AutoCloseable {
       lowerRegion = !lowerRegion;
     }
     found.sort((a, b) -> Float.compare(b.area(), a.area()));
-    return new ArrayList<>(found.subList(0, Math.min(7, found.size())));
+    return new ArrayList<>(found.subList(0, Math.min(12, found.size())));
   }
 
   // Из каждой машины получаем 1024 числа, описывающих внешний вид.
@@ -295,10 +312,12 @@ final class Vision implements AutoCloseable {
     output.put(1, trainedFeatures);
     wide.runForMultipleInputsOutputs(new Object[] {normalized}, output);
     float[] feature = unit(trainedFeatures[0]);
+    boolean distant = Math.min((b.r - b.l) * w, (b.b - b.t) * h) < 112;
+    float[][] weights = distant ? distantWeights : trainedWeights;
     float top = -Float.MAX_VALUE, second = -Float.MAX_VALUE;
     int match = -1;
     for (int i = 0; i < russian.size(); i++) {
-      float score = dot(feature, trainedWeights[i]);
+      float score = dot(feature, weights[i]);
       if (score > top) {
         second = top;
         top = score;
@@ -306,26 +325,31 @@ final class Vision implements AutoCloseable {
       } else if (score > second) second = score;
     }
     if (match >= 0
-        && top >= .65f
+        && top >= (distant ? .63f : .60f)
         && top - second >= .18f
         && !russian.get(match).model.equals("__other__"))
       return new Prediction(russian.get(match), top >= .80f && top - second >= .25f);
-    int index = prediction(logits[0]);
+    int index = prediction(logits[0], distant ? .88 : .73);
     return index < 0
         ? new Prediction(null, false)
-        : new Prediction(generations.get(index), prediction(logits[0], .90) == index);
+        : new Prediction(generations.get(index), prediction(logits[0], .96) == index);
   }
 
-  private record Prediction(Spec spec, boolean certain) {}
+  private record Prediction(Spec spec, boolean certain, float[] features) {
+    Prediction(Spec spec, boolean certain) {
+      this(spec, certain, null);
+    }
+  }
 
   private Prediction identify(
       Bitmap image, Box box, List<Spec> ownLabels, List<float[]> ownSamples) {
     float[] vec = extract(image, box);
     Spec match = compare(vec, ownLabels, ownSamples, .85f);
-    if (match != null) return new Prediction(match, true);
-    match = compare(vec, labels, examples, .82f);
-    if (match != null) return new Prediction(match, true);
-    return classify(image, box);
+    if (match != null) return new Prediction(match, true, vec);
+    match = compare(vec, labels, examples, .88f);
+    if (match != null) return new Prediction(match, true, vec);
+    Prediction p = classify(image, box);
+    return new Prediction(p.spec(), p.certain(), vec);
   }
 
   // Отдаём результат только той же машине. Не копим очередь старых кадров.
@@ -337,6 +361,7 @@ final class Vision implements AutoCloseable {
           && target.manual == null
           && targetNumber.equals(target.number)
           && SystemClock.elapsedRealtime() - predictionStarted <= 1800) {
+        target.appearance = answer.features();
         target.see(answer.spec(), false, answer.certain());
       }
     } catch (InterruptedException e) {
@@ -441,10 +466,15 @@ final class Vision implements AutoCloseable {
     final int id;
     final String plate;
     final Spec spec;
-    final boolean confirmed;
+    final boolean confirmed, observed;
+    final float[] features;
+    final long firstSeen;
 
     Result(Track t) {
       box = t.box;
+      observed = t.misses == 0;
+      features = t.appearance;
+      firstSeen = t.firstSeen;
       id = t.id;
       plate = t.number;
       confirmed = t.manual != null;
@@ -453,6 +483,9 @@ final class Vision implements AutoCloseable {
 
     Result(Result old, Spec s, String p) {
       box = old.box;
+      observed = old.observed;
+      features = old.features;
+      firstSeen = old.firstSeen;
       id = old.id;
       plate = p;
       confirmed = true;
@@ -480,18 +513,21 @@ final class Vision implements AutoCloseable {
         track.see(answer.spec(), true, answer.certain());
       }
     } else if (inFlight == null) {
+      int preferred = preferredTrack;
       Track next =
           tracker.tracks.stream()
               .filter(t -> t.misses == 0 && t.manual == null)
               .filter(t -> (t.box.r - t.box.l) * image.getWidth() >= 46)
               .filter(t -> now - t.checked >= (t.guess == null ? 280 : 3500))
               .min(
-                  Comparator.<Track>comparingInt(t -> t.guess == null ? 0 : 1)
+                  Comparator.<Track>comparingInt(
+                          t -> t.id == preferred && t.guess == null ? 0 : t.guess == null ? 1 : 2)
                       .thenComparingLong(t -> t.checked)
                       .thenComparingDouble(t -> -t.box.area()))
               .orElse(null);
       if (next != null) {
         target = next;
+        if (preferredTrack == next.id) preferredTrack = -1;
         targetNumber = next.number;
         predictionStarted = next.checked = now;
         Box current = next.box;

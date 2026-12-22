@@ -40,7 +40,29 @@ public final class MainActivity extends ComponentActivity {
   private PreviewView preview;
   private ImageView image;
   private Overlay overlay;
-  private TextView status, guide;
+  private TextView status, guide, selectedName, brand;
+  private Button details, record, modeButton;
+  private static final String[] MODES = {"Подписи", "Рамки", "Без меток"};
+  private int pinned = -1;
+  private Result selected;
+  private Session stateModel;
+  private SessionStore sessions;
+  private boolean foreground;
+  private final Runnable timer =
+      new Runnable() {
+        public void run() {
+          if (dead || !sessions.isRecording()) return;
+          long elapsed = Math.max(0, SystemClock.elapsedRealtime() - stateModel.startTime) / 1000;
+          brand.setText(
+              String.format(
+                  Locale.ROOT,
+                  "● %02d:%02d · %d авто",
+                  elapsed / 60,
+                  elapsed % 60,
+                  sessions.count()));
+          uiHandler.postDelayed(this, 500);
+        }
+      };
   private Button freeze;
   private ProcessCameraProvider provider;
   private androidx.camera.core.Camera camera;
@@ -50,6 +72,13 @@ public final class MainActivity extends ComponentActivity {
 
   public static final class Session extends androidx.lifecycle.ViewModel {
     final LinkedHashMap<String, String[]> lines = new LinkedHashMap<>();
+    SessionStore store;
+    long startTime;
+
+    @Override
+    protected void onCleared() {
+      if (store != null) store.close();
+    }
   }
 
   private LinkedHashMap<String, String[]> report;
@@ -128,7 +157,17 @@ public final class MainActivity extends ComponentActivity {
   @Override
   public void onCreate(Bundle state) {
     super.onCreate(state);
-    report = new androidx.lifecycle.ViewModelProvider(this).get(Session.class).lines;
+    stateModel = new androidx.lifecycle.ViewModelProvider(this).get(Session.class);
+    report = stateModel.lines;
+    if (stateModel.store == null) stateModel.store = new SessionStore(getApplicationContext());
+    sessions = stateModel.store;
+    sessions.setErrorListener(
+        message -> {
+          if (!dead) {
+            syncRecording();
+            toast(message);
+          }
+        });
     saved = getSharedPreferences("cars", MODE_PRIVATE);
     LinearLayout root = stack(true);
     root.setBackgroundColor(INK);
@@ -143,13 +182,22 @@ public final class MainActivity extends ComponentActivity {
         });
     LinearLayout top = stack(false);
     top.setPadding(dp(15), 0, dp(12), 0);
-    TextView name = text("АвтоЛинза", 20, LIGHT);
-    name.setTypeface(Typeface.DEFAULT_BOLD);
+    brand = text("АвтоЛинза", 18, LIGHT);
+    brand.setSingleLine(true);
+    brand.setMaxWidth(dp(160));
+    brand.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    brand.setTypeface(Typeface.DEFAULT_BOLD);
     status = text("Запуск…", 13, MINT);
     status.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
-    top.addView(name);
+    status.setSingleLine(true);
+    status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    top.addView(brand);
     top.addView(status, new LinearLayout.LayoutParams(0, -1, 1));
-    root.addView(top, -1, dp(46));
+    modeButton = button("Подписи", false, this::chooseMode);
+    LinearLayout.LayoutParams markerLayout = new LinearLayout.LayoutParams(dp(93), dp(48));
+    markerLayout.setMargins(dp(8), 0, 0, 0);
+    top.addView(modeButton, markerLayout);
+    root.addView(top, -1, dp(54));
     FrameLayout stage = new FrameLayout(this);
     stage.setBackgroundColor(Color.BLACK);
     preview = new PreviewView(this);
@@ -158,45 +206,23 @@ public final class MainActivity extends ComponentActivity {
     image = new ImageView(this);
     image.setScaleType(ImageView.ScaleType.FIT_CENTER);
     image.setVisibility(View.GONE);
-    overlay = new Overlay(this, this::edit);
+    overlay = new Overlay(this, this::selectCar);
+    setMode(getPreferences(MODE_PRIVATE).getInt("overlay", 0));
     stage.addView(preview);
     stage.addView(image);
     stage.addView(overlay);
     root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
-    guide = text("Наведите камеру на автомобиль", 13, 0xffcfdae9);
-    guide.setGravity(Gravity.CENTER);
-    root.addView(guide, -1, dp(34));
-    View scale = new View(this);
-    GradientDrawable colors =
-        new GradientDrawable(
-            GradientDrawable.Orientation.LEFT_RIGHT,
-            new int[] {
-              Overlay.tint(75),
-              Overlay.tint(130),
-              Overlay.tint(185),
-              Overlay.tint(255),
-              Overlay.tint(335),
-              Overlay.tint(450)
-            });
-    colors.setCornerRadius(dp(3));
-    scale.setBackground(colors);
-    LinearLayout.LayoutParams bar = new LinearLayout.LayoutParams(-1, dp(3));
-    bar.setMargins(dp(12), 0, dp(12), dp(9));
-    root.addView(scale, bar);
+    root.addView(cameraPanel(), -1, -2);
     LinearLayout tools = stack(false);
-    tools.setPadding(dp(6), 0, dp(6), dp(10));
-    freeze = button("Пауза", true, this::toggle);
+    tools.setPadding(dp(6), 0, dp(6), dp(8));
+    record = button("● Запись", true, this::toggleRecording);
+    freeze = button("Пауза", false, this::toggle);
+    tools.addView(record);
+    tools.addView(button("Сессии", false, () -> SessionHistory.show(this, sessions)));
     tools.addView(freeze);
-    tools.addView(
-        button(
-            "Фото",
-            false,
-            () -> {
-              if (vision != null) pick.launch("image/*");
-            }));
-    tools.addView(button("Отчёт", false, this::showReport));
-    tools.addView(button("Справка", false, this::help));
-    root.addView(tools, -1, dp(58));
+    tools.addView(button("Ещё", false, this::more));
+    root.addView(tools, -1, dp(56));
+    syncRecording();
     setContentView(root);
     ScaleGestureDetector pinch =
         new ScaleGestureDetector(
@@ -241,6 +267,200 @@ public final class MainActivity extends ComponentActivity {
                 });
           }
         });
+  }
+
+  private void setMode(int index) {
+    if (index < 0 || index >= MODES.length) index = 0;
+    modeButton.setText(MODES[index] + " ▾");
+    modeButton.setContentDescription("Вид камеры. " + MODES[index]);
+    overlay.mode(index);
+    getPreferences(MODE_PRIVATE).edit().putInt("overlay", index).apply();
+  }
+
+  private void chooseMode() {
+    new AlertDialog.Builder(this)
+        .setTitle("Что показывать в кадре")
+        .setSingleChoiceItems(
+            new String[] {"Модели и характеристики", "Только рамки", "Без меток"},
+            getPreferences(MODE_PRIVATE).getInt("overlay", 0),
+            (d, i) -> {
+              setMode(i);
+              d.dismiss();
+            })
+        .setNegativeButton("Закрыть", null)
+        .show();
+  }
+
+  private void more() {
+    new AlertDialog.Builder(this)
+        .setTitle("АвтоЛинза")
+        .setItems(
+            new String[] {"Все машины в кадре", "Открыть фото", "Отчёт и CSV", "Справка"},
+            (d, i) -> {
+              switch (i) {
+                case 0:
+                  List<Result> cars = new ArrayList<>(visible);
+                  if (cars.isEmpty()) {
+                    toast("В кадре пока нет машин");
+                    return;
+                  }
+                  String[] rows = new String[cars.size()];
+                  for (int j = 0; j < cars.size(); j++) {
+                    Result r = cars.get(j);
+                    rows[j] = modelName(r) + (r.plate.isEmpty() ? "" : " · " + r.plate);
+                  }
+                  new AlertDialog.Builder(this)
+                      .setTitle("Машины в кадре")
+                      .setItems(
+                          rows,
+                          (a, k) -> {
+                            int id = cars.get(k).id;
+                            for (Result r : visible)
+                              if (r.id == id) {
+                                selectCar(id);
+                                return;
+                              }
+                            toast("Машина уже вышла из кадра");
+                          })
+                      .setNegativeButton("Закрыть", null)
+                      .show();
+                  break;
+                case 1:
+                  if (sessions.isRecording()) toast("Завершите запись кнопкой «Стоп»");
+                  else if (vision != null) pick.launch("image/*");
+                  break;
+                case 2:
+                  showReport();
+                  break;
+                case 3:
+                  help();
+                  break;
+              }
+            })
+        .setNegativeButton("Закрыть", null)
+        .show();
+  }
+
+  private void toggleRecording() {
+    if (sessions.isRecording()) {
+      if (!still && recent != null) sessions.offer(recent, visible, true);
+      sessions.stop();
+      syncRecording();
+      toast("Запись завершена. Результат в «Сессиях»");
+    } else {
+      if (still || camera == null || recent == null) {
+        toast("Для записи включите камеру");
+        return;
+      }
+      stateModel.startTime = SystemClock.elapsedRealtime();
+      sessions.start();
+      sessions.offer(recent, visible, true);
+      syncRecording();
+      toast("Сохраняются карточки машин с миниатюрами");
+    }
+  }
+
+  private void syncRecording() {
+    uiHandler.removeCallbacks(timer);
+    boolean recording = sessions.isRecording();
+    record.setText(recording ? "■ Стоп" : "● Запись");
+    record.setContentDescription(recording ? "Остановить запись сессии" : "Начать запись сессии");
+    ((GradientDrawable) record.getBackground()).setColor(recording ? 0xffff8383 : MINT);
+    brand.setTextSize(recording ? 15 : 18);
+    brand.setTextColor(recording ? 0xffff9090 : LIGHT);
+    if (recording) timer.run();
+    else brand.setText("АвтоЛинза");
+    updateRecordButton();
+  }
+
+  private void updateRecordButton() {
+    boolean enable = sessions.isRecording() || (!still && camera != null && recent != null);
+    if (record.isEnabled() != enable) record.setEnabled(enable);
+    record.setAlpha(enable ? 1f : .5f);
+  }
+
+  private View cameraPanel() {
+    LinearLayout line = stack(false);
+    line.setPadding(dp(14), dp(4), dp(9), dp(4));
+    LinearLayout caption = stack(true);
+    caption.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+    selectedName = text("Поиск автомобилей", 15, LIGHT);
+    selectedName.setSingleLine(true);
+    selectedName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    selectedName.setTypeface(Typeface.DEFAULT_BOLD);
+    guide = text("Наведите камеру на машину", 12, 0xffcfdae9);
+    guide.setLines(2);
+    guide.setGravity(Gravity.TOP | Gravity.START);
+    guide.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    caption.addView(selectedName, -1, -2);
+    caption.addView(guide, -1, -2);
+    line.addView(caption, new LinearLayout.LayoutParams(0, -2, 1));
+    details =
+        button(
+            "Уточнить",
+            false,
+            () -> {
+              if (selected != null) edit(selected);
+            });
+    details.setEnabled(false);
+    details.setAlpha(.5f);
+    line.addView(details, new LinearLayout.LayoutParams(dp(86), dp(48)));
+    return line;
+  }
+
+  private void selectCar(int id) {
+    pinned = id;
+    if (vision != null && !still) vision.prefer(id);
+    updateSelection();
+    renderOverlay(!still);
+  }
+
+  private String modelName(Result r) {
+    return r.spec == null ? "Модель не определена" : (r.confirmed ? "" : "? ") + r.spec.model;
+  }
+
+  private void updateSelection() {
+    int previous = selected == null ? -1 : selected.id;
+    selected = null;
+    double best = -1;
+    for (Result r : visible) {
+      double score =
+          (r.id == pinned ? 100 : 0)
+              + (r.spec != null ? 10 : 0)
+              + (!r.plate.isEmpty() ? 2 : 0)
+              + (r.id == previous ? 1 : 0)
+              + r.box.area();
+      if (score > best) {
+        best = score;
+        selected = r;
+      }
+    }
+    if (selected == null || selected.id != pinned) pinned = -1;
+    String title = selected == null ? "Поиск автомобилей" : modelName(selected);
+    String facts = "";
+    if (selected != null) {
+      Spec s = selected.spec;
+      if (s != null && s.power() > 0) facts = s.hp + " л.с.";
+      if (s != null && !s.drive.equals("—")) facts += (facts.isEmpty() ? "" : " · ") + s.drive;
+      if (!selected.plate.isEmpty()) facts += (facts.isEmpty() ? "" : " · ") + selected.plate;
+      if (facts.isEmpty()) facts = "Коснитесь машины для выбора";
+    } else facts = "Держите телефон ровно или приблизьте кадр";
+    if (!title.contentEquals(selectedName.getText())) selectedName.setText(title);
+    if (!facts.contentEquals(guide.getText())) guide.setText(facts);
+    int color = Overlay.tint(selected == null || selected.spec == null ? 0 : selected.spec.power());
+    if (selectedName.getCurrentTextColor() != color) selectedName.setTextColor(color);
+    details.setEnabled(selected != null);
+    details.setAlpha(selected != null ? 1f : .5f);
+    updateRecordButton();
+  }
+
+  private void renderOverlay(boolean animate) {
+    overlay.show(
+        visible,
+        recent == null ? 1 : recent.getWidth(),
+        recent == null ? 1 : recent.getHeight(),
+        animate,
+        selected == null ? -1 : selected.id);
   }
 
   private void startCamera() {
@@ -338,16 +558,12 @@ public final class MainActivity extends ComponentActivity {
             recent = frame;
             visible = list;
             if (photo) image.setImageBitmap(frame);
-            overlay.show(list, frame.getWidth(), frame.getHeight(), !photo);
-            String caption = (photo ? "Фото" : "●  Камера") + "   ·   " + list.size() + " авто";
+            updateSelection();
+            if (!photo && foreground && sessions.isRecording()) sessions.offer(frame, list);
+            renderOverlay(!photo);
+            String caption = (photo ? "Фото · " : "") + list.size() + " в кадре";
             if (!caption.contentEquals(status.getText())) status.setText(caption);
-            String instruction =
-                ocrFailed
-                    ? "Не удалось прочитать текст"
-                    : list.isEmpty()
-                        ? "Нужен более крупный вид автомобиля"
-                        : "Нажмите на плашку, чтобы уточнить данные";
-            if (!instruction.contentEquals(guide.getText())) guide.setText(instruction);
+            if (ocrFailed && list.isEmpty()) guide.setText("Не удалось прочитать текст");
           };
       uiHandler.post(queuedFrame);
     } catch (Exception e) {
@@ -367,10 +583,11 @@ public final class MainActivity extends ComponentActivity {
     if (recent != null) {
       image.setImageBitmap(recent);
       image.setVisibility(View.VISIBLE);
-      overlay.show(visible, recent.getWidth(), recent.getHeight(), false);
+      renderOverlay(false);
     }
     if (provider != null) provider.unbindAll();
     camera = null;
+    updateRecordButton();
     freeze.setText("Камера");
     status.setText("Стоп-кадр");
   }
@@ -393,7 +610,8 @@ public final class MainActivity extends ComponentActivity {
     image.setVisibility(View.GONE);
     recent = null;
     visible = Collections.emptyList();
-    overlay.show(visible, 1, 1, false);
+    updateSelection();
+    renderOverlay(false);
     startCamera();
   }
 
@@ -402,7 +620,8 @@ public final class MainActivity extends ComponentActivity {
     int token = ++epoch;
     recent = null;
     visible = Collections.emptyList();
-    overlay.show(visible, 1, 1, false);
+    updateSelection();
+    renderOverlay(false);
     image.setImageDrawable(null);
     image.setVisibility(View.VISIBLE);
     status.setText("Анализ фото…");
@@ -610,8 +829,10 @@ public final class MainActivity extends ComponentActivity {
                       List<Result> next = new ArrayList<>();
                       for (Result r : visible) next.add(r == item ? new Result(r, s, number) : r);
                       visible = next;
-                      if (recent != null)
-                        overlay.show(visible, recent.getWidth(), recent.getHeight(), false);
+                      if (sessions.isRecording() && recent != null)
+                        sessions.offer(recent, next, true);
+                      updateSelection();
+                      renderOverlay(false);
                       Bitmap example = learn.isChecked() ? recent : null;
                       worker.execute(
                           () -> {
@@ -677,16 +898,24 @@ public final class MainActivity extends ComponentActivity {
     new AlertDialog.Builder(this)
         .setTitle("Как пользоваться")
         .setMessage(
-            "Наведите камеру на машину или выберите фото. Для увеличения раздвиньте пальцы."
-                + " Работайте с телефона на стоянке или с пассажирского места.\n\n"
+            "Наведите камеру на машину или выберите фото в «Ещё». Кнопка вверху меняет вид. Серые"
+                + " уголки без подписи означают, что машина найдена, но модель неизвестна. Для"
+                + " увеличения раздвиньте пальцы. Работайте с телефона на стоянке или с"
+                + " пассажирского места.\n\n"
                 + "Знак ? означает предварительную оценку. Сеть знает 896 вариантов от 76 марок."
-                + " Добавлены 43 группы моделей российского рынка. Привод и мощность зависят от"
-                + " версии. Чем зеленее цвет, тем выше середина диапазона. Серый — данных нет.\n\n"
-                + "Нажмите на машину или плашку, чтобы уточнить модель, проверить номер и добавить"
-                + " строку в отчёт. Кнопка «Камера» возобновит просмотр.\n\n"
-                + "Кадры не записываются. Номера обычного российского формата могут читаться с"
-                + " ошибками. Данные запоминаются на устройстве только по вашей отметке."
-                + " Сохранённых машин — "
+                + " Групп автомобилей в российской модели — "
+                + (vision == null ? 0 : vision.trainedCount())
+                + ". Привод и мощность зависят от версии. Чем зеленее цвет, тем выше середина"
+                + " диапазона. Серый — данных нет.\n\n"
+                + "Выберите машину и нажмите «Уточнить», чтобы проверить модель и номер или"
+                + " добавить строку в отчёт. Кнопка «Камера» возобновит просмотр.\n\n"
+                + "«Запись» сохраняет на телефоне сессию с миниатюрами, временем появления, цветом,"
+                + " моделью и номером. Полное видео не сохраняется. «Пауза» замораживает кадр,"
+                + " «Камера» продолжает наблюдение. «Стоп» или сворачивание завершают сессию."
+                + " Просмотр и удаление — в «Сессиях». Без номера возможны повторы, цвет"
+                + " приблизительный.\n\n"
+                + "Номера обычного российского формата могут читаться с ошибками. Личные образцы"
+                + " сохраняются по вашей отметке. Сохранённых машин — "
                 + saved.getAll().size()
                 + ". Личных образцов — "
                 + (vision == null ? 0 : vision.sampleCount)
@@ -726,7 +955,26 @@ public final class MainActivity extends ComponentActivity {
   }
 
   @Override
+  protected void onStart() {
+    super.onStart();
+    foreground = true;
+  }
+
+  @Override
+  protected void onStop() {
+    foreground = false;
+    if (!isChangingConfigurations() && sessions.isRecording()) {
+      if (!still && recent != null) sessions.offer(recent, visible, true);
+      sessions.stop();
+      syncRecording();
+    }
+    super.onStop();
+  }
+
+  @Override
   protected void onDestroy() {
+    sessions.setErrorListener(null);
+    uiHandler.removeCallbacksAndMessages(null);
     dead = true;
     epoch++;
     if (provider != null) provider.unbindAll();

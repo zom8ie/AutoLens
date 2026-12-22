@@ -93,7 +93,8 @@ final class Road {
     Box box;
     int misses, votes, unknown, plateVotes;
     int hits = 1;
-    long seenAt;
+    long seenAt, firstSeen;
+    float[] appearance;
     float speedX, speedY;
     Spec guess, candidate, manual;
     String number = "", pending = "";
@@ -135,6 +136,7 @@ final class Road {
       if (photo || plateVotes >= 2) {
         if (!number.isEmpty() && !number.equals(s)) {
           manual = null;
+          appearance = null;
           guess = null;
           candidate = null;
           votes = 0;
@@ -147,7 +149,9 @@ final class Road {
 
   // Сопоставляем самые убедительные пары первыми, независимо от размера бокса.
   static final class Tracker {
-    int serial = 0;
+    // Сквозной номер исключает совпадения при повороте экрана во время записи.
+    private static final java.util.concurrent.atomic.AtomicInteger serial =
+        new java.util.concurrent.atomic.AtomicInteger();
     List<Track> tracks = new ArrayList<>();
 
     void clear() {
@@ -204,13 +208,14 @@ final class Road {
         } else if (now - old.seenAt <= 320) {
           old.misses++;
           next.add(old);
-          if (old.hits >= 2) visible.add(old);
+          // Короткий пропуск оставляем на экране, дольше помним только для повторного поиска.
+          if (old.hits >= 2 && now - old.seenAt <= 165 && old.misses <= 2) visible.add(old);
         }
       }
       for (int j = 0; j < boxes.size(); j++) {
         if (used[j]) continue;
-        Track track = new Track(++serial, boxes.get(j));
-        track.seenAt = now;
+        Track track = new Track(serial.incrementAndGet(), boxes.get(j));
+        track.firstSeen = track.seenAt = now;
         next.add(track);
         if (photo) visible.add(track);
       }
