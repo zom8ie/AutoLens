@@ -74,6 +74,10 @@ final class SessionStore {
     errors = listener;
   }
 
+  synchronized void clearErrorListener(Consumer<String> listener) {
+    if (errors == listener) errors = null;
+  }
+
   private void error(String text) {
     main.post(
         () -> {

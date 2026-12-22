@@ -34,7 +34,25 @@ public final class MainActivity extends ComponentActivity {
   private final ExecutorService worker = Executors.newSingleThreadExecutor();
   private volatile Vision vision;
   private volatile boolean still, dead;
-  private volatile int epoch;
+  private final CameraGeneration generation = new CameraGeneration();
+  private Preview boundPreview;
+  private ImageAnalysis boundAnalysis;
+  private Runnable rotationRestart;
+  private int boundRotation = -1;
+  private final android.hardware.display.DisplayManager.DisplayListener displayListener =
+      new android.hardware.display.DisplayManager.DisplayListener() {
+        public void onDisplayAdded(int id) {}
+
+        public void onDisplayRemoved(int id) {}
+
+        public void onDisplayChanged(int id) {
+          android.view.Display display = preview == null ? null : preview.getDisplay();
+          if (display != null
+              && display.getDisplayId() == id
+              && boundRotation >= 0
+              && display.getRotation() != boundRotation) restartForRotation();
+        }
+      };
   private long lastFrame;
   private float touchX, touchY;
   private boolean focusTap, distantFocus;
@@ -51,6 +69,7 @@ public final class MainActivity extends ComponentActivity {
   private Result selected;
   private Session stateModel;
   private SessionStore sessions;
+  private java.util.function.Consumer<String> errorListener;
   private boolean foreground;
   private final Runnable timer =
       new Runnable() {
@@ -177,13 +196,14 @@ public final class MainActivity extends ComponentActivity {
     report = stateModel.lines;
     if (stateModel.store == null) stateModel.store = new SessionStore(getApplicationContext());
     sessions = stateModel.store;
-    sessions.setErrorListener(
+    errorListener =
         message -> {
           if (!dead) {
             syncRecording();
             toast(message);
           }
-        });
+        };
+    sessions.setErrorListener(errorListener);
     saved = getSharedPreferences("cars", MODE_PRIVATE);
     LinearLayout root = stack(true);
     root.setBackgroundColor(INK);
@@ -627,29 +647,86 @@ public final class MainActivity extends ComponentActivity {
     }
   }
 
+  // Отвязываем только камеру этого экрана, чтобы не отключить новый экран после поворота.
+  private void unbindOwned() {
+    if (boundAnalysis != null) boundAnalysis.clearAnalyzer();
+    if (provider != null) {
+      if (boundPreview != null) provider.unbind(boundPreview);
+      if (boundAnalysis != null) provider.unbind(boundAnalysis);
+    }
+    boundPreview = null;
+    boundAnalysis = null;
+    camera = null;
+  }
+
+  @Override
+  public void onConfigurationChanged(android.content.res.Configuration config) {
+    super.onConfigurationChanged(config);
+    restartForRotation();
+  }
+
+  private void restartForRotation() {
+    if (dead || still || vision == null) return;
+    generation.next();
+    if (queuedFrame != null) uiHandler.removeCallbacks(queuedFrame);
+    if (rotationRestart != null) uiHandler.removeCallbacks(rotationRestart);
+    visible = Collections.emptyList();
+    recent = null;
+    selected = null;
+    pinned = -1;
+    focusEpoch++;
+    distantFocus = false;
+    updateSelection();
+    renderOverlay(false);
+    status.setText("Поворот камеры…");
+    rotationRestart =
+        () -> {
+          rotationRestart = null;
+          if (!dead && !still) startCamera();
+        };
+    // Ожидаем обновления размеров PreviewView и ViewPort после поворота.
+    uiHandler.postDelayed(rotationRestart, 250);
+  }
+
   private void startCamera() {
     if (dead || still || vision == null) return;
+    if (rotationRestart != null) {
+      uiHandler.removeCallbacks(rotationRestart);
+      rotationRestart = null;
+    }
     if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
       ask.launch(Manifest.permission.CAMERA);
       return;
     }
     denied = false;
+    int token = generation.next();
     if (preview.getWidth() == 0 || preview.getHeight() == 0) {
-      preview.postDelayed(this::startCamera, 100);
+      preview.postDelayed(
+          () -> {
+            if (generation.matches(token)) startCamera();
+          },
+          100);
       return;
     }
     status.setText("Камера");
     freeze.setText("Пауза");
     guide.setText("Наведите камеру на автомобиль");
-    int token = ++epoch;
     worker.execute(() -> vision.tracker.clear());
     ListenableFuture<ProcessCameraProvider> ready = ProcessCameraProvider.getInstance(this);
     ready.addListener(
         () -> {
-          if (dead || still || token != epoch) return;
+          if (dead || still || !generation.matches(token)) return;
           try {
             provider = ready.get();
-            provider.unbindAll();
+            if (preview.getDisplay() == null || preview.getViewPort() == null) {
+              preview.postDelayed(
+                  () -> {
+                    if (generation.matches(token)) startCamera();
+                  },
+                  150);
+              return;
+            }
+            unbindOwned();
             int rotation = preview.getDisplay().getRotation();
             boolean stable =
                 Preview.getPreviewCapabilities(
@@ -674,7 +751,11 @@ public final class MainActivity extends ComponentActivity {
             analysis.setAnalyzer(worker, proxy -> analyze(proxy, token));
             ViewPort vp = preview.getViewPort();
             if (vp == null) {
-              preview.postDelayed(this::startCamera, 150);
+              preview.postDelayed(
+                  () -> {
+                    if (generation.matches(token)) startCamera();
+                  },
+                  150);
               return;
             }
             UseCaseGroup group =
@@ -684,10 +765,14 @@ public final class MainActivity extends ComponentActivity {
                     .setViewPort(vp)
                     .build();
             try {
+              boundPreview = show;
+              boundAnalysis = analysis;
               camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group);
+              boundRotation = rotation;
             } catch (IllegalArgumentException | IllegalStateException failure) {
               if (!stable) throw failure;
-              provider.unbindAll();
+              unbindOwned();
+              analysis.setAnalyzer(worker, proxy -> analyze(proxy, token));
               Preview fallback = new Preview.Builder().setTargetRotation(rotation).build();
               fallback.setSurfaceProvider(preview.getSurfaceProvider());
               UseCaseGroup basic =
@@ -696,11 +781,15 @@ public final class MainActivity extends ComponentActivity {
                       .addUseCase(analysis)
                       .setViewPort(vp)
                       .build();
+              boundPreview = fallback;
+              boundAnalysis = analysis;
               camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, basic);
+              boundRotation = rotation;
               android.util.Log.w(
                   "AutoLens", "Стабилизация недоступна с текущими настройками камеры", failure);
             }
           } catch (Exception e) {
+            unbindOwned();
             status.setText("Камера недоступна");
             guide.setText("Попробуйте фото из галереи");
             freeze.setText("Повтор");
@@ -714,7 +803,7 @@ public final class MainActivity extends ComponentActivity {
     Bitmap frame;
     try {
       long now = SystemClock.elapsedRealtime();
-      if (dead || still || token != epoch || now - lastFrame < 70) return;
+      if (dead || still || !generation.matches(token) || now - lastFrame < 70) return;
       lastFrame = now;
       Rect r = proxy.getCropRect();
       Matrix matrix = new Matrix();
@@ -722,7 +811,10 @@ public final class MainActivity extends ComponentActivity {
       Bitmap raw = proxy.toBitmap();
       frame = Bitmap.createBitmap(raw, r.left, r.top, r.width(), r.height(), matrix, true);
     } catch (Exception e) {
-      runOnUiThread(() -> status.setText("Ошибка кадра"));
+      runOnUiThread(
+          () -> {
+            if (!dead && !still && generation.matches(token)) status.setText("Ошибка кадра");
+          });
       return;
     } finally {
       proxy.close();
@@ -744,7 +836,7 @@ public final class MainActivity extends ComponentActivity {
       boolean ocrFailed = vision.ocrFailed;
       queuedFrame =
           () -> {
-            if (dead || epoch != token || still != photo) return;
+            if (dead || !generation.matches(token) || still != photo) return;
             recent = frame;
             visible = list;
             if (photo) image.setImageBitmap(frame);
@@ -760,7 +852,7 @@ public final class MainActivity extends ComponentActivity {
     } catch (Exception e) {
       runOnUiThread(
           () -> {
-            if (epoch == token) {
+            if (generation.matches(token)) {
               status.setText("Ошибка анализа");
               guide.setText(e.getClass().getSimpleName());
             }
@@ -771,12 +863,17 @@ public final class MainActivity extends ComponentActivity {
   private void hold() {
     if (still) return;
     still = true;
+    generation.next();
+    if (rotationRestart != null) {
+      uiHandler.removeCallbacks(rotationRestart);
+      rotationRestart = null;
+    }
     if (recent != null) {
       image.setImageBitmap(recent);
       image.setVisibility(View.VISIBLE);
       renderOverlay(false);
     }
-    if (provider != null) provider.unbindAll();
+    unbindOwned();
     camera = null;
     focusEpoch++;
     distantFocus = false;
@@ -793,8 +890,9 @@ public final class MainActivity extends ComponentActivity {
               Uri.parse("package:" + getPackageName())));
       return;
     }
-    if (!still && recent != null) {
-      hold();
+    if (!still) {
+      if (camera != null || rotationRestart != null) hold();
+      else startCamera();
       return;
     }
     if (vision == null) return;
@@ -810,7 +908,7 @@ public final class MainActivity extends ComponentActivity {
 
   private void openImage(Uri uri) {
     hold();
-    int token = ++epoch;
+    int token = generation.next();
     recent = null;
     visible = Collections.emptyList();
     updateSelection();
@@ -836,7 +934,7 @@ public final class MainActivity extends ComponentActivity {
           } catch (Exception e) {
             runOnUiThread(
                 () -> {
-                  if (token == epoch) {
+                  if (generation.matches(token)) {
                     status.setText("Ошибка фото");
                     guide.setText("Выберите другое изображение");
                   }
@@ -1143,7 +1241,8 @@ public final class MainActivity extends ComponentActivity {
                           number.isEmpty() ? runId + "#" + item.id : number,
                           new String[] {s.model, s.hp, number, s.drive});
                       List<Result> next = new ArrayList<>();
-                      for (Result r : visible) next.add(r.id == item.id ? new Result(r, s, number) : r);
+                      for (Result r : visible)
+                        next.add(r.id == item.id ? new Result(r, s, number) : r);
                       visible = next;
                       if (sessions.isRecording() && recent != null)
                         sessions.offer(recent, next, true);
@@ -1274,11 +1373,20 @@ public final class MainActivity extends ComponentActivity {
   protected void onStart() {
     super.onStart();
     foreground = true;
+    android.hardware.display.DisplayManager manager =
+        (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
+    if (manager != null) manager.registerDisplayListener(displayListener, uiHandler);
+    android.view.Display display = preview == null ? null : preview.getDisplay();
+    if (display != null && boundRotation >= 0 && display.getRotation() != boundRotation)
+      restartForRotation();
   }
 
   @Override
   protected void onStop() {
     foreground = false;
+    android.hardware.display.DisplayManager manager =
+        (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
+    if (manager != null) manager.unregisterDisplayListener(displayListener);
     if (!isChangingConfigurations() && sessions.isRecording()) {
       if (!still && recent != null) sessions.offer(recent, visible, true);
       sessions.stop();
@@ -1289,11 +1397,11 @@ public final class MainActivity extends ComponentActivity {
 
   @Override
   protected void onDestroy() {
-    sessions.setErrorListener(null);
+    sessions.clearErrorListener(errorListener);
     uiHandler.removeCallbacksAndMessages(null);
     dead = true;
-    epoch++;
-    if (provider != null) provider.unbindAll();
+    generation.next();
+    unbindOwned();
     worker.execute(
         () -> {
           if (vision != null) vision.close();
