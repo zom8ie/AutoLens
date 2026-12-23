@@ -132,11 +132,14 @@ final class SessionIndex {
       for (Entry e : used) {
         if (e.box == null || e.box.overlap(o.box) < .80f || Long.bitCount(e.hash ^ o.hash) > 6)
           continue;
+        if (e.track != o.track && !e.plate.isEmpty() && o.plate.isEmpty()) continue;
         if (!e.plate.isEmpty() && !o.plate.isEmpty() && !e.plate.equals(o.plate)) continue;
         if (conflicting(e, o)) continue;
         if (known != null
             && known != e
-            && ((!known.plate.isEmpty() && !e.plate.isEmpty() && !known.plate.equals(e.plate))
+            && ((!known.plate.isEmpty()
+                    && !known.plate.equals(e.plate)
+                    && !known.plate.equals(o.plate))
                 || colorDistance(known.color, e.color) > 80
                 || (known.confirmed && e.confirmed && !known.model.equals(e.model)))) continue;
         duplicate = e;
@@ -191,6 +194,7 @@ final class SessionIndex {
       if (aliased != null
           && entries.contains(aliased)
           && !used.contains(aliased)
+          && (aliased.track == o.track || aliased.plate.isEmpty() || !o.plate.isEmpty())
           && (!conflicting(aliased, o) || (aliased.track == o.track && o.correction))
           && (o.plate.isEmpty() || aliased.plate.isEmpty() || aliased.plate.equals(o.plate)))
         trackMatch = aliased;
@@ -230,6 +234,9 @@ final class SessionIndex {
               || first - e.last > 60000
               || visible.contains(e.track)
               || used.contains(e)
+              || (e.track != o.track && !e.plate.isEmpty() && !e.plate.equals(o.plate))
+              || (trackMatch != null && e != trackMatch && !trackMatch.plate.isEmpty()
+                  && !trackMatch.plate.equals(o.plate))
               || colorDistance(e.color, o.color) > 36
               || (!plate.isEmpty() && !e.plate.isEmpty() && !e.plate.equals(plate))
               || (o.confirmed && e.confirmed && !o.model.equals(e.model))) continue;
@@ -254,6 +261,7 @@ final class SessionIndex {
       double bestScore = 0;
       for (Entry e : entries) {
         if (used.contains(e)) continue;
+        if (e.track != o.track && !e.plate.isEmpty() && o.plate.isEmpty()) continue;
         if (!o.plate.isEmpty() && !e.plate.isEmpty() && !o.plate.equals(e.plate)) continue;
         if (conflicting(e, o) && !(e.track == o.track && o.correction)) continue;
         double score = 0;

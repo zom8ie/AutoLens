@@ -53,6 +53,7 @@ final class Vision implements AutoCloseable {
   private final Map<Integer, Long> textChecked = new HashMap<>();
   private boolean readFullFrame = true;
   private Track target;
+  private Box targetBox;
   private String targetNumber;
   final Tracker tracker = new Tracker();
   private final Bitmap small = Bitmap.createBitmap(320, 320, Bitmap.Config.ARGB_8888);
@@ -373,6 +374,7 @@ final class Vision implements AutoCloseable {
       if (visible.contains(target)
           && target.manual == null
           && targetNumber.equals(target.number)
+          && ocrSameObservation(targetBox, target.box, target.misses)
           && SystemClock.elapsedRealtime() - predictionStarted <= 1800) {
         target.appearance = answer.features();
         target.see(answer.spec(), false, answer.certain());
@@ -447,7 +449,8 @@ final class Vision implements AutoCloseable {
       }
       if (hit != null && seen.add(hit.id)) {
         for (Track track : visible) {
-          if (track.id == hit.id && track.manual == null) {
+          if (track.id == hit.id && track.manual == null
+              && ocrSameObservation(hit.box, track.box, track.misses)) {
             track.read(value, photo);
             break;
           }
@@ -516,17 +519,20 @@ final class Vision implements AutoCloseable {
           candidates.add(track.id);
       snapshots.sort(
           Comparator.comparingLong(
-              t -> ocrOrder(candidates.contains(t.id), textChecked.getOrDefault(t.id, 0L))));
+              (Result t) -> ocrOrder(candidates.contains(t.id), textChecked.getOrDefault(t.id, 0L)))
+              .thenComparingDouble(t -> -t.box.area()));
       Result chosen = snapshots.get(0);
       textChecked.put(chosen.id, now);
       Box b = chosen.box;
       int l = Math.max(0, Math.round(b.l * textWidth)),
-          t = Math.max(0, Math.round(b.t * textHeight));
+          // На отдельном проходе увеличиваем нижнюю часть машины, где обычно находится номер.
+          // Целый кадр по-прежнему проверяется на чередующихся проходах.
+          t = Math.max(0, Math.round((b.t + .30f * (b.b - b.t)) * textHeight));
       int r = Math.min(textWidth, Math.round(b.r * textWidth)),
           bottom = Math.min(textHeight, Math.round(b.b * textHeight));
       if (r <= l || bottom <= t) return;
       textRegion = new Rect(l, t, r, bottom);
-      float scale = Math.min(3f, Math.max(1f, 800f / (r - l)));
+      float scale = Math.min(4f, Math.max(1f, 1000f / (r - l)));
       textInputWidth = Math.round((r - l) * scale);
       textInputHeight = Math.round((bottom - t) * scale);
       Bitmap crop = Bitmap.createBitmap(textInputWidth, textInputHeight, Bitmap.Config.ARGB_8888);
@@ -611,7 +617,7 @@ final class Vision implements AutoCloseable {
       Track next =
           tracker.tracks.stream()
               .filter(t -> t.misses == 0 && t.manual == null)
-              .filter(t -> (t.box.r - t.box.l) * image.getWidth() >= 46)
+              .filter(t -> classifiableVehicle(t.box, image.getWidth(), image.getHeight()))
               .filter(t -> now - t.checked >= (t.guess == null ? 280 : 3500))
               .min(
                   Comparator.<Track>comparingInt(
@@ -625,6 +631,7 @@ final class Vision implements AutoCloseable {
         targetNumber = next.number;
         predictionStarted = next.checked = now;
         Box current = next.box;
+        targetBox = current;
         List<Spec> ownLabels = new ArrayList<>(personal);
         List<float[]> ownSamples = new ArrayList<>(samples);
         inFlight = classifier.submit(() -> identify(image, current, ownLabels, ownSamples));

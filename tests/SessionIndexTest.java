@@ -27,6 +27,32 @@ public class SessionIndexTest {
   }
 
   public static void main(String[] args) {
+    // Пустой номер новой рамки не должен склеить старый номер через alias.
+    SessionIndex aliases = new SessionIndex();
+    SessionIndex.Entry numberedAlias = one(aliases, car(101, .1f, "А111АА 16", 0, 100), 1000);
+    check(one(aliases, car(102, .1f, "А111АА 16", 0, 100), 1100) == numberedAlias);
+    SessionIndex.Entry other = one(aliases, car(103, .7f, "", 0, 100), 1200);
+    List<SessionIndex.Entry> adjacent = aliases.accept(
+        Arrays.asList(car(103, .1f, "", 0, 100), car(102, .1f, "", 0, 100)), 1300);
+    check(adjacent.get(0) == other && adjacent.get(1) == numberedAlias);
+    check(other.plate.isEmpty() && numberedAlias.plate.equals("А111АА 16") && aliases.merges.isEmpty());
+
+    // Сходство признаков не переносит номер существующей карточки на другую.
+    SessionIndex appearance = new SessionIndex();
+    SessionIndex.Entry unnumbered = one(appearance, new SessionIndex.Observation(
+        201, box(.7f), "", "", "", "", false, 0xff888888, 0, 100, new float[] {1, 0}, 1000), 1000);
+    SessionIndex.Entry numberedAppearance = one(appearance, car(202, .1f, "А222АА 16", 0, 100), 2000);
+    check(numberedAppearance != unnumbered);
+    check(one(appearance, new SessionIndex.Observation(
+        202, box(.1f), "", "", "", "", false, 0xff888888, 0, 100, new float[] {1, 0}, 2000), 2100)
+        == numberedAppearance);
+    check(unnumbered.plate.isEmpty() && numberedAppearance.plate.equals("А222АА 16") && appearance.merges.isEmpty());
+
+    SessionIndex safety = new SessionIndex();
+    SessionIndex.Entry numbered = one(safety, car(101, .1f, "А111АА 16", 0, 100), 1000);
+    SessionIndex.Entry replaced = one(safety, car(102, .1f, "", 0, 100), 1200);
+    check(numbered != replaced && replaced.plate.isEmpty() && numbered.plate.equals("А111АА 16"));
+    check(one(safety, car(102, .1f, "А111АА 16", 0, 100), 1400) == numbered);
     SessionIndex index = new SessionIndex();
     SessionIndex.Entry a = one(index, car(1, .1f, "", 0, 100), 1000);
     check(one(index, car(1, .12f, "А111АА 16", 0, 120), 1100) == a);

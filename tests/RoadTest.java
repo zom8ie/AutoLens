@@ -31,8 +31,10 @@ public class RoadTest {
     check(one.number.isEmpty());
     one.read("А111АА 16", false);
     check(!one.number.isEmpty());
-    check(db.update(Collections.emptyList(), 260, false).contains(one));
-    check(db.update(Collections.singletonList(a), 320, false).get(0) == one);
+    check(db.update(Collections.emptyList(), 260, false).isEmpty());
+    check(db.update(Collections.singletonList(a), 320, false).isEmpty());
+    Track rediscovered = db.update(Collections.singletonList(a), 390, false).get(0);
+    check(rediscovered != one && rediscovered.number.isEmpty());
     db.clear();
     check(db.update(Collections.singletonList(a), 400, true).get(0) != one);
     Spec polo = new Spec("VW Polo", "90–125", "передний"),
@@ -81,8 +83,7 @@ public class RoadTest {
     Tracker live = new Tracker();
     check(live.update(List.of(a), 100, false).isEmpty());
     Track moving = live.update(List.of(a.offset(.08f, 0)), 170, false).get(0);
-    check(live.update(List.of(), 240, false).contains(moving));
-    check(live.update(List.of(a.offset(.22f, 0)), 320, false).get(0) == moving);
+    check(live.update(List.of(a.offset(.15f, 0)), 240, false).get(0) == moving);
     moving.see(polo, false, true);
     check(moving.guess == polo);
     moving.see(other, false, true);
@@ -95,7 +96,8 @@ public class RoadTest {
     Track first = gap.update(List.of(a), 180, false).get(0);
     check(first.firstSeen == 100);
     check(gap.update(List.of(), 360, false).isEmpty());
-    check(gap.update(List.of(a), 410, false).get(0) == first);
+    check(gap.update(List.of(a), 410, false).isEmpty());
+    check(gap.update(List.of(a), 470, false).get(0) != first);
     check(dashboard(new Box(0f, .65f, 1f, 1f)));
     check(!dashboard(new Box(.1f, .5f, .9f, .95f)));
     check(!dashboard(new Box(0f, .1f, 1f, 1f)));
@@ -150,11 +152,20 @@ public class RoadTest {
     check(persistentObservation(1010, 1000, false, "А123ВС 16"));
     check(!persistentObservation(999, 1000, false, ""));
     check(!readableVehicle(new Box(0, 0, 83f / 720, 59f / 1200), 720, 1200));
-    check(!readableVehicle(new Box(0, 0, 120f / 720, 80f / 1200), 720, 1200));
-    check(!readableVehicle(new Box(0, 0, 150f / 720, 80f / 1200), 720, 1200));
-    check(!readableVehicle(new Box(0, 0, 144f / 720, 107f / 1200), 720, 1200));
+    check(readableVehicle(new Box(0, 0, 120f / 720, 80f / 1200), 720, 1200));
+    check(readableVehicle(new Box(0, 0, 150f / 720, 80f / 1200), 720, 1200));
+    check(readableVehicle(new Box(0, 0, 144f / 720, 107f / 1200), 720, 1200));
     check(readableVehicle(new Box(0, 0, 160f / 720, 80f / 1200), 720, 1200));
-    check(!readableVehicle(new Box(0, 0, 119f / 720, 200f / 1200), 720, 1200));
+    check(readableVehicle(new Box(0, 0, 119f / 720, 200f / 1200), 720, 1200));
+    check(!readableVehicle(new Box(0, 0, 95f / 720, 48f / 1200), 720, 1200));
+    check(!classifiableVehicle(new Box(0, 0, 120f / 720, 80f / 1200), 720, 1200));
+    check(classifiableVehicle(new Box(0, 0, 128f / 720, 64f / 1200), 720, 1200));
+    Tracker jump = new Tracker();
+    Track original = jump.update(List.of(a), 100, true).get(0);
+    original.read("А123ВС 16", true);
+    check(jump.update(List.of(a.offset(.15f, 0)), 180, false).isEmpty());
+    Track replacement = jump.update(List.of(a.offset(.15f, 0)), 240, false).get(0);
+    check(replacement != original && replacement.number.isEmpty());
     for (int offset = 0; offset < 560; offset += 7)
       check(
           readableVehicle(

@@ -82,7 +82,14 @@ final class Road {
   static boolean readableVehicle(Box b, int width, int height) {
     int w = Math.round(b.r * width) - Math.round(b.l * width);
     int h = Math.round(b.b * height) - Math.round(b.t * height);
-    return w >= 160 && h >= 80;
+    return w >= 96 && h >= 48;
+  }
+
+  // Для предположения о модели нужно больше деталей, чем для рамки.
+  static boolean classifiableVehicle(Box b, int width, int height) {
+    int w = Math.round(b.r * width) - Math.round(b.l * width);
+    int h = Math.round(b.b * height) - Math.round(b.t * height);
+    return w >= 128 && h >= 64;
   }
 
   // Приблизительная яркость с выбранных точек кузова, не фотография и не координаты.
@@ -106,6 +113,14 @@ final class Road {
 
   static long ocrOrder(boolean candidate, long lastSeen) {
     return candidate ? lastSeen - Long.MAX_VALUE / 2 : lastSeen;
+  }
+
+  // Результат OCR относится к старому кадру: не присваиваем его сместившейся рамке.
+  static boolean ocrSameObservation(Box captured, Box current, int misses) {
+    if (misses != 0 || captured.area() <= 0 || current.area() <= 0) return false;
+    float dx = Math.abs(captured.x() - current.x()) / (captured.r - captured.l);
+    float dy = Math.abs(captured.y() - current.y()) / (captured.b - captured.t);
+    return captured.overlap(current) >= .65f && dx <= .12f && dy <= .12f;
   }
 
   // Отбрасываем область, закрывающую почти всю ширину и низ кадра.
@@ -313,11 +328,17 @@ final class Road {
       float[][] scores = new float[tracks.size()][boxes.size()];
       for (int i = 0; i < tracks.size(); i++) {
         Track old = tracks.get(i);
+        // После пропуска геометрия одна не доказывает, что в рамке та же машина.
+        if (old.misses > 0) continue;
         float dt = Math.min(180, now - old.seenAt);
         Box predicted = old.box.offset(old.speedX * dt, old.speedY * dt);
         for (int j = 0; j < boxes.size(); j++) {
           Box box = boxes.get(j);
-          scores[i][j] = Math.max(old.box.overlap(box), predicted.overlap(box) * .92f);
+          float dx = Math.abs(old.box.x() - box.x()) / Math.max(old.box.r - old.box.l, box.r - box.l);
+          float dy = Math.abs(old.box.y() - box.y()) / Math.max(old.box.b - old.box.t, box.b - box.t);
+          // При резком скачке безопаснее создать новую рамку, чем перенести чужой номер.
+          if (dx <= .30f && dy <= .30f)
+            scores[i][j] = Math.max(old.box.overlap(box), predicted.overlap(box) * .92f);
         }
       }
 
@@ -349,8 +370,7 @@ final class Road {
         } else if (now - old.seenAt <= 320) {
           old.misses++;
           next.add(old);
-          // Короткий пропуск оставляем на экране, дольше помним только для повторного поиска.
-          if (old.hits >= 2 && now - old.seenAt <= 165 && old.misses <= 2) visible.add(old);
+          // Рамку не показываем без обнаружения, но коротко помним для повторного поиска.
         }
       }
       for (int j = 0; j < boxes.size(); j++) {
