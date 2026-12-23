@@ -147,6 +147,29 @@ final class SessionStore {
     if (now - lastDiagnostic >= 1000) {
       lastDiagnostic = now;
       final int frameWidth = frame.getWidth(), frameHeight = frame.getHeight();
+      int[] pixels = new int[cars.size() * 16];
+      int count = 0;
+      for (Vision.Result car : cars) {
+        if (!car.observed || car.box == null) continue;
+        Road.Box b = car.box;
+        for (int y = 0; y < 4; y++)
+          for (int x = 0; x < 4; x++) {
+            int px =
+                Math.max(
+                    0,
+                    Math.min(
+                        frameWidth - 1,
+                        Math.round((b.l + (b.r - b.l) * (x + .5f) / 4) * frameWidth)));
+            int py =
+                Math.max(
+                    0,
+                    Math.min(
+                        frameHeight - 1,
+                        Math.round((b.t + (b.b - b.t) * (y + .5f) / 4) * frameHeight)));
+            pixels[count++] = frame.getPixel(px, py);
+          }
+      }
+      final int[] light = Road.lightStats(pixels, count);
       io.execute(
           () -> {
             if (run.failed) return;
@@ -156,7 +179,7 @@ final class SessionStore {
               try (FileOutputStream out = new FileOutputStream(diag, true)) {
                 if (header)
                   out.write(
-                      ("версия,устройство,android,время,ширина,высота,анализ_мс,машин,с_моделью,с_номером,ошибка_ocr,поворот_кадра\n")
+                      ("версия,устройство,android,время,ширина,высота,анализ_мс,машин,с_моделью,с_номером,ошибка_ocr,поворот_кадра,яркость_кузова,тёмных_процентов,засвет_процентов\n")
                           .getBytes(StandardCharsets.UTF_8));
                 int models = 0, plates = 0;
                 for (Vision.Result c : cars) {
@@ -166,7 +189,7 @@ final class SessionStore {
                 String device =
                     (Build.MANUFACTURER + " " + Build.MODEL).replaceAll("[^A-Za-z0-9 _.-]", "_");
                 String row =
-                    "0.11.0,"
+                    "0.12.0,"
                         + device
                         + ","
                         + Build.VERSION.SDK_INT
@@ -188,6 +211,12 @@ final class SessionStore {
                         + ocrFailed
                         + ","
                         + angle
+                        + ","
+                        + light[0]
+                        + ","
+                        + light[1]
+                        + ","
+                        + light[2]
                         + "\n";
                 out.write(row.getBytes(StandardCharsets.UTF_8));
               }
@@ -219,7 +248,7 @@ final class SessionStore {
     io.execute(
         () -> {
           try {
-            if (!run.failed) observe(run, frame, copy, time);
+            if (!run.failed) observe(run, frame, copy, time, now);
           } catch (Exception e) {
             fail(run, e);
           } finally {
@@ -232,11 +261,12 @@ final class SessionStore {
 
   private record Sample(SessionIndex.Observation observation, Bitmap thumb) {}
 
-  private void observe(Run run, Bitmap frame, List<Vision.Result> cars, long time)
+  private void observe(Run run, Bitmap frame, List<Vision.Result> cars, long time, long elapsed)
       throws IOException, JSONException {
     List<Sample> samples = new ArrayList<>();
     for (Vision.Result car : cars) {
       if (!car.observed || car.box == null || car.box.area() <= 0) continue;
+      if (!Road.persistentObservation(elapsed, car.firstSeen, car.confirmed, car.plate)) continue;
       Sample sample = sample(frame, car, run.saved.started);
       if (sample != null) samples.add(sample);
     }
@@ -245,23 +275,13 @@ final class SessionStore {
     List<SessionIndex.Entry> entries = run.index.accept(observations, time);
     run.count = run.index.entries.size();
     boolean structureChanged = run.count != run.savedCount || !run.index.merges.isEmpty();
-    // Старые файлы должны оставаться пригодными до замены индекса на диске.
-    for (SessionIndex.Merge merge : run.index.merges) {
-      File dir = directory(run.saved.id);
-      File removed = new File(dir, merge.remove() + ".jpg");
-      if (merge.useRemovedImage()) {
-        File tmp = new File(dir, merge.keep() + ".tmp");
-        Files.copy(removed.toPath(), tmp.toPath(), StandardCopyOption.REPLACE_EXISTING);
-        replace(tmp, new File(dir, merge.keep() + ".jpg"));
-      }
-    }
     boolean changed = false;
     for (int i = 0; i < entries.size(); i++) {
       SessionIndex.Entry entry = entries.get(i);
       Sample sample = samples.get(i);
       float quality = sample.observation.quality();
       if (entry.quality == 0 || quality > entry.quality * 1.22f) {
-        writeImage(run.saved.id, entry.id, sample.thumb);
+        entry.image = writeImage(run.saved.id, entry.id, sample.thumb);
         entry.quality = quality;
       }
       sample.thumb.recycle();
@@ -271,13 +291,6 @@ final class SessionStore {
       save(run);
       run.lastSave = time;
       run.savedCount = run.count;
-      for (SessionIndex.Merge merge : run.index.merges) {
-        try {
-          Files.deleteIfExists(new File(directory(run.saved.id), merge.remove() + ".jpg").toPath());
-        } catch (IOException e) {
-          android.util.Log.w("AutoLens", "Осталась лишняя миниатюра", e);
-        }
-      }
     }
   }
 
@@ -354,7 +367,8 @@ final class SessionStore {
             Math.max(
                 started,
                 System.currentTimeMillis()
-                    - Math.max(0, SystemClock.elapsedRealtime() - car.firstSeen))),
+                    - Math.max(0, SystemClock.elapsedRealtime() - car.firstSeen)),
+            car.correction),
         thumb);
   }
 
@@ -404,14 +418,10 @@ final class SessionStore {
     }
   }
 
-  private void writeImage(String session, int id, Bitmap image) throws IOException {
-    File dir = directory(session);
-    File temp = new File(dir, id + ".tmp");
-    try (FileOutputStream stream = new FileOutputStream(temp)) {
-      if (!image.compress(Bitmap.CompressFormat.JPEG, 85, stream))
-        throw new IOException("Ошибка JPEG");
-    }
-    replace(temp, new File(dir, id + ".jpg"));
+  private String writeImage(String session, int id, Bitmap image) throws IOException {
+    java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
+    if (!image.compress(Bitmap.CompressFormat.JPEG, 85, data)) throw new IOException("Ошибка JPEG");
+    return SessionFiles.writeNew(directory(session), id, data.toByteArray());
   }
 
   private void save(Run run) throws IOException, JSONException {
@@ -428,6 +438,7 @@ final class SessionStore {
     for (SessionIndex.Entry e : entries) {
       JSONObject car = new JSONObject();
       car.put("id", e.id);
+      car.put("image", e.imageName());
       car.put("first", e.first);
       car.put("last", e.last);
       car.put("model", e.model);
@@ -439,9 +450,7 @@ final class SessionStore {
       cars.put(car);
     }
     json.put("cars", cars);
-    File dir = directory(s.id), temp = new File(dir, "index.tmp");
-    Files.write(temp.toPath(), json.toString().getBytes(StandardCharsets.UTF_8));
-    replace(temp, new File(dir, "index.json"));
+    SessionFiles.writeIndex(directory(s.id), json.toString().getBytes(StandardCharsets.UTF_8));
   }
 
   private Saved read(File dir) throws IOException, JSONException {
@@ -455,6 +464,7 @@ final class SessionStore {
     for (int i = 0; i < cars.length(); i++) {
       JSONObject car = cars.getJSONObject(i);
       SessionIndex.Entry e = new SessionIndex.Entry(car.getInt("id"), car.getLong("first"));
+      e.image = SessionFiles.choose(e.id, car.optString("image", ""));
       e.last = car.optLong("last", e.first);
       e.model = car.optString("model");
       e.hp = car.optString("hp");
@@ -500,12 +510,6 @@ final class SessionStore {
             if (!SessionIndex.combine(latest.entries, first, duplicate))
               throw new IOException("Карточки изменились");
             writeIndex(latest, latest.entries);
-            // Старую миниатюру удаляем лишь после успешного сохранения индекса.
-            try {
-              Files.deleteIfExists(new File(dir, duplicate + ".jpg").toPath());
-            } catch (IOException e) {
-              android.util.Log.w("AutoLens", "Осталась лишняя миниатюра", e);
-            }
             main.post(() -> done.accept(latest));
           } catch (Exception e) {
             error("Не удалось объединить карточки");
@@ -549,7 +553,7 @@ final class SessionStore {
           try {
             result =
                 BitmapFactory.decodeFile(
-                    new File(directory(session.id), entry.id + ".jpg").getAbsolutePath());
+                    new File(directory(session.id), entry.imageName()).getAbsolutePath());
           } catch (Exception ignored) {
           }
           Bitmap bitmap = result;
@@ -568,8 +572,10 @@ final class SessionStore {
             if (files == null) throw new IOException("Каталог недоступен");
             for (File file : files) {
               if (file.isFile()
-                  && file.getName()
-                      .matches("index\\.(json|tmp)|[0-9]+\\.(jpg|tmp)|diagnostics\\.csv"))
+                  && (SessionFiles.validImage(file.getName())
+                      || file.getName()
+                          .matches(
+                              "index\\.(json|tmp)|[0-9]+(?:_[0-9a-f]{32}\\.jpg)?\\.tmp|diagnostics\\.csv")))
                 Files.delete(file.toPath());
             }
             Files.delete(dir.toPath());
@@ -612,13 +618,28 @@ final class SessionStore {
                   File diagnostic = new File(dir, "diagnostics.csv");
                   if (diagnostic.isFile()) files.add(diagnostic);
                   for (SessionIndex.Entry entry : saved.entries) {
-                    File image = new File(dir, entry.id + ".jpg");
+                    File image = new File(dir, entry.imageName());
                     if (!image.isFile()) throw new IOException("Отсутствует фото в сессии");
                     files.add(image);
                   }
                   for (File f : files) {
                     zip.putNextEntry(new ZipEntry(dir.getName() + "/" + f.getName()));
                     try (java.io.InputStream in = new java.io.FileInputStream(f)) {
+                      byte[] buffer = new byte[32768];
+                      int n;
+                      while ((n = in.read(buffer)) != -1) zip.write(buffer, 0, n);
+                    }
+                    zip.closeEntry();
+                  }
+                  // Копии под прежними именами сохраняют совместимость старых анализаторов.
+                  java.util.Set<String> used = new java.util.HashSet<>();
+                  for (File f : files) used.add(f.getName());
+                  for (SessionIndex.Entry entry : saved.entries) {
+                    String legacy = entry.id + ".jpg";
+                    if (!used.add(legacy)) continue;
+                    zip.putNextEntry(new ZipEntry(dir.getName() + "/" + legacy));
+                    try (java.io.InputStream in =
+                        new java.io.FileInputStream(new File(dir, entry.imageName()))) {
                       byte[] buffer = new byte[32768];
                       int n;
                       while ((n = in.read(buffer)) != -1) zip.write(buffer, 0, n);

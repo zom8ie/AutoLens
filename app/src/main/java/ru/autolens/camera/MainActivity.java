@@ -44,6 +44,18 @@ public final class MainActivity extends ComponentActivity {
   private int previousImageRotation = -1;
   private Runnable orientationUpdate;
   private android.view.OrientationEventListener orientationListener;
+  private android.hardware.SensorManager sensorManager;
+  private android.hardware.Sensor gravitySensor;
+  private final android.hardware.SensorEventListener gravityListener =
+      new android.hardware.SensorEventListener() {
+        public void onAccuracyChanged(android.hardware.Sensor sensor, int accuracy) {}
+
+        public void onSensorChanged(android.hardware.SensorEvent event) {
+          if (event.values.length < 3) return;
+          acceptOrientation(
+              ImageOrientation.gravityDegrees(event.values[0], event.values[1], event.values[2]));
+        }
+      };
   private final android.hardware.display.DisplayManager.DisplayListener displayListener =
       new android.hardware.display.DisplayManager.DisplayListener() {
         public void onDisplayAdded(int id) {}
@@ -269,21 +281,16 @@ public final class MainActivity extends ComponentActivity {
     root.addView(tools, -1, dp(56));
     syncRecording();
     setContentView(root);
+    sensorManager = (android.hardware.SensorManager) getSystemService(SENSOR_SERVICE);
+    gravitySensor =
+        sensorManager == null
+            ? null
+            : sensorManager.getDefaultSensor(android.hardware.Sensor.TYPE_GRAVITY);
     orientationListener =
         new android.view.OrientationEventListener(this) {
           @Override
           public void onOrientationChanged(int degrees) {
-            int candidate = ImageOrientation.stableSurface(degrees);
-            if (candidate < 0 || candidate == orientationCandidate) return;
-            orientationCandidate = candidate;
-            if (orientationUpdate != null) uiHandler.removeCallbacks(orientationUpdate);
-            orientationUpdate =
-                () -> {
-                  orientationUpdate = null;
-                  physicalRotation = orientationCandidate;
-                  updateImageRotation();
-                };
-            uiHandler.postDelayed(orientationUpdate, 500);
+            acceptOrientation(degrees);
           }
         };
     ScaleGestureDetector pinch =
@@ -674,6 +681,29 @@ public final class MainActivity extends ComponentActivity {
     } catch (IllegalArgumentException | IllegalStateException e) {
       toast("Не удалось установить фокус");
     }
+  }
+
+  private void acceptOrientation(int degrees) {
+    int candidate = ImageOrientation.stableSurface(degrees);
+    if (candidate < 0) {
+      // Пока положение неоднозначно, не применяем ранее запланированный поворот.
+      if (orientationUpdate != null) {
+        uiHandler.removeCallbacks(orientationUpdate);
+        orientationUpdate = null;
+        orientationCandidate = -1;
+      }
+      return;
+    }
+    if (candidate == orientationCandidate) return;
+    orientationCandidate = candidate;
+    if (orientationUpdate != null) uiHandler.removeCallbacks(orientationUpdate);
+    orientationUpdate =
+        () -> {
+          orientationUpdate = null;
+          physicalRotation = orientationCandidate;
+          updateImageRotation();
+        };
+    uiHandler.postDelayed(orientationUpdate, 350);
   }
 
   private void updateImageRotation() {
@@ -1322,11 +1352,11 @@ public final class MainActivity extends ComponentActivity {
                           new String[] {s.model, s.hp, number, s.drive});
                       List<Result> next = new ArrayList<>();
                       for (Result r : visible)
-                        next.add(r.id == item.id ? new Result(r, s, number) : r);
+                        next.add(r.id == item.id ? new Result(r, s, number, true) : r);
                       visible = next;
                       List<Result> corrected = new ArrayList<>();
                       for (Result r : recentRecorded)
-                        corrected.add(r.id == item.id ? new Result(r, s, number) : r);
+                        corrected.add(r.id == item.id ? new Result(r, s, number, true) : r);
                       recentRecorded = corrected;
                       if (sessions.isRecording()) offerRecent();
                       updateSelection();
@@ -1460,7 +1490,12 @@ public final class MainActivity extends ComponentActivity {
     super.onStart();
     foreground = true;
     updateImageRotation();
-    if (orientationListener != null && orientationListener.canDetectOrientation())
+    boolean usingGravity =
+        sensorManager != null
+            && gravitySensor != null
+            && sensorManager.registerListener(
+                gravityListener, gravitySensor, android.hardware.SensorManager.SENSOR_DELAY_UI);
+    if (!usingGravity && orientationListener != null && orientationListener.canDetectOrientation())
       orientationListener.enable();
     android.hardware.display.DisplayManager manager =
         (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
@@ -1473,6 +1508,7 @@ public final class MainActivity extends ComponentActivity {
   @Override
   protected void onStop() {
     foreground = false;
+    if (sensorManager != null) sensorManager.unregisterListener(gravityListener);
     if (orientationListener != null) orientationListener.disable();
     if (orientationUpdate != null) {
       uiHandler.removeCallbacks(orientationUpdate);

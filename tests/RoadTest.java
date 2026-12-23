@@ -105,6 +105,66 @@ public class RoadTest {
     check(ocrCoordinate(45, 0, 90, 90) == 45);
     check(ocrOrder(true, 2000) < ocrOrder(false, 0));
     check(ocrOrder(true, 1000) < ocrOrder(true, 2000));
+    Box d1 = new Box(.1f, .2f, .4f, .5f),
+        d2 = new Box(.11f, .21f, .39f, .49f),
+        neighbor = new Box(.36f, .2f, .66f, .5f);
+    check(duplicateBox(d1, d2));
+    check(!duplicateBox(d1, neighbor));
+    check(!duplicateBox(d1, new Box(.10f, .20f, .75f, .6f)));
+    List<Box> unique =
+        distinctDetections(
+            Arrays.asList(
+                new Detection(d2, .5f), new Detection(neighbor, .6f), new Detection(d1, .9f)),
+            12);
+    check(unique.size() == 2 && unique.contains(d1) && unique.contains(neighbor));
+    int[] optimal = Tracker.assignment(new float[][] {{.569f, .111f}, {.633f, .538f}}, 2);
+    check(optimal[0] == 0 && optimal[1] == 1);
+    int[] unmatched = Tracker.assignment(new float[][] {{.1f, .2f}, {.1f, .8f}}, 2);
+    check(unmatched[0] == -1 && unmatched[1] == 1);
+    check(Tracker.assignment(new float[0][0], 0).length == 0);
+    Tracker parked = new Tracker();
+    List<Track> cars =
+        parked.update(
+            Arrays.asList(new Box(0, .2f, .4f, .6f), new Box(.2f, .2f, .6f, .6f)), 100, true);
+    Track left = cars.get(0), right = cars.get(1);
+    List<Track> updated =
+        parked.update(
+            Arrays.asList(new Box(.11f, .2f, .51f, .6f), new Box(.32f, .2f, .72f, .6f)),
+            200,
+            false);
+    check(
+        updated.contains(left)
+            && updated.contains(right)
+            && left.box.l == .11f
+            && right.box.l == .32f);
+    check(joinedPlate(" A123BC. ", "716 RUS").equals("А123ВС 716"));
+    check(joinedPlate("A123BC", "16 РУС").equals("А123ВС 16"));
+    check(joinedPlate("A123BC", "1167").isEmpty());
+    check(joinedPlate("not a plate", "116 RUS").isEmpty());
+    check(touchesTileEdge(new Box(.001f, .2f, .4f, .6f), true, false, false, false));
+    check(!touchesTileEdge(new Box(.001f, .2f, .4f, .6f), false, false, false, false));
+    check(touchesTileEdge(new Box(.2f, .2f, .999f, .6f), false, false, true, false));
+    check(!persistentObservation(1249, 1000, false, ""));
+    check(persistentObservation(1250, 1000, false, ""));
+    check(persistentObservation(1010, 1000, true, ""));
+    check(persistentObservation(1010, 1000, false, "А123ВС 16"));
+    check(!persistentObservation(999, 1000, false, ""));
+    check(!readableVehicle(new Box(0, 0, 83f / 720, 59f / 1200), 720, 1200));
+    check(!readableVehicle(new Box(0, 0, 120f / 720, 80f / 1200), 720, 1200));
+    check(!readableVehicle(new Box(0, 0, 150f / 720, 80f / 1200), 720, 1200));
+    check(!readableVehicle(new Box(0, 0, 144f / 720, 107f / 1200), 720, 1200));
+    check(readableVehicle(new Box(0, 0, 160f / 720, 80f / 1200), 720, 1200));
+    check(!readableVehicle(new Box(0, 0, 119f / 720, 200f / 1200), 720, 1200));
+    for (int offset = 0; offset < 560; offset += 7)
+      check(
+          readableVehicle(
+              new Box(offset / 720f, .1f, (offset + 160) / 720f, .1f + 80f / 1202), 720, 1202));
+    check(joinedPlate("A123BC?", "116").isEmpty());
+    check(joinedPlate("A123BC", "116?").isEmpty());
+    check(
+        Arrays.equals(lightStats(new int[] {0xff000000, 0xffffffff}, 2), new int[] {127, 50, 50}));
+    check(Arrays.equals(lightStats(new int[0], 0), new int[] {-1, -1, -1}));
+    check(Arrays.equals(lightStats(new int[] {0xff808080}, 1), new int[] {128, 0, 0}));
     System.out.println("OK: " + n);
   }
 }

@@ -14,6 +14,12 @@ final class ImageOrientationTest {
   }
 
   public static void main(String[] args) {
+    check(ImageOrientation.gravityDegrees(0, 9.8f, 0) == 0);
+    check(ImageOrientation.gravityDegrees(-9.8f, 0, 0) == 90);
+    check(ImageOrientation.gravityDegrees(0, -9.8f, 0) == 180);
+    check(ImageOrientation.gravityDegrees(9.8f, 0, 0) == 270);
+    check(ImageOrientation.gravityDegrees(0, 0, 9.8f) == -1);
+    check(ImageOrientation.gravityDegrees(Float.NaN, 9, 0) == -1);
     check(ImageOrientation.surface(-1) == -1);
     check(ImageOrientation.stableSurface(44) == -1 && ImageOrientation.stableSurface(46) == -1);
     check(ImageOrientation.stableSurface(90) == 3 && ImageOrientation.stableSurface(350) == 0);
@@ -27,6 +33,6 @@ final class ImageOrientationTest {
     check(same(ImageOrientation.rotate(b, 270), new Road.Box(.2f, .6f, .7f, .9f)));
     for (int angle : new int[] {0, 90, 180, 270})
       check(same(b, ImageOrientation.rotate(ImageOrientation.rotate(b, angle), 360 - angle)));
-    System.out.println("ImageOrientation: 14 проверок");
+    System.out.println("ImageOrientation: 20 проверок");
   }
 }

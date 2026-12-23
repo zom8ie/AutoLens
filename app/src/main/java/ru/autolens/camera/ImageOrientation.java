@@ -2,6 +2,14 @@ package ru.autolens.camera;
 
 // Преобразования между положением датчика, кадром анализа и экраном.
 final class ImageOrientation {
+  // Гравитационный вектор не зависит от направления на магнитный север.
+  static int gravityDegrees(float x, float y, float z) {
+    if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) return -1;
+    if (x * x + y * y < 1f || 4f * (x * x + y * y) < z * z) return -1;
+    int angle = Math.round((float) Math.toDegrees(Math.atan2(-x, y)));
+    return (angle % 360 + 360) % 360;
+  }
+
   static int surface(int degrees) {
     if (degrees < 0 || degrees >= 360) return -1;
     if (degrees >= 45 && degrees < 135) return 3;

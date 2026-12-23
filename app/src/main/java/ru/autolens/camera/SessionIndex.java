@@ -19,7 +19,26 @@ final class SessionIndex {
       long hash,
       float quality,
       float[] features,
-      long firstSeen) {
+      long firstSeen,
+      boolean correction) {
+    Observation(
+        int track,
+        Road.Box box,
+        String model,
+        String hp,
+        String drive,
+        String plate,
+        boolean confirmed,
+        int color,
+        long hash,
+        float quality,
+        float[] features,
+        long firstSeen) {
+      this(
+          track, box, model, hp, drive, plate, confirmed, color, hash, quality, features, firstSeen,
+          false);
+    }
+
     Observation(
         int track,
         Road.Box box,
@@ -31,7 +50,7 @@ final class SessionIndex {
         int color,
         long hash,
         float quality) {
-      this(track, box, model, hp, drive, plate, confirmed, color, hash, quality, null, 0);
+      this(track, box, model, hp, drive, plate, confirmed, color, hash, quality, null, 0, false);
     }
   }
 
@@ -43,7 +62,12 @@ final class SessionIndex {
     float quality;
     float[] features;
     Road.Box box;
-    String model = "", hp = "", drive = "", plate = "";
+    String model = "", hp = "", drive = "", plate = "", image = "";
+
+    String imageName() {
+      return SessionFiles.choose(id, image);
+    }
+
     boolean confirmed;
 
     Entry(int id, long time) {
@@ -56,7 +80,7 @@ final class SessionIndex {
       track = o.track;
       if (o.features != null) features = o.features;
       box = new Road.Box(o.box.l, o.box.t, o.box.r, o.box.b);
-      if (!o.plate.isEmpty()) plate = o.plate;
+      if (o.correction || !o.plate.isEmpty()) plate = o.plate;
       if (!o.model.isEmpty() && (o.confirmed || !confirmed)) {
         model = o.model;
         hp = o.hp;
@@ -76,6 +100,7 @@ final class SessionIndex {
 
   final List<Merge> merges = new ArrayList<>();
   private int serial;
+  private final java.util.Map<Integer, Entry> aliases = new java.util.HashMap<>();
 
   // Все наблюдения одного кадра передаются вместе, чтобы соседние машины не слились.
   List<Entry> accept(List<Observation> observations, long time) {
@@ -85,11 +110,59 @@ final class SessionIndex {
     Set<Entry> used = new HashSet<>();
     List<Entry> result = new ArrayList<>();
     for (Observation o : observations) {
+      if (o.correction) {
+        Entry direct = aliases.get(o.track);
+        if (direct == null)
+          for (Entry e : entries)
+            if (e.track == o.track) {
+              direct = e;
+              break;
+            }
+        if (direct != null && entries.contains(direct) && !used.contains(direct)) {
+          direct.update(o, time);
+          aliases.put(o.track, direct);
+          used.add(direct);
+          result.add(direct);
+          continue;
+        }
+      }
+      // Редко детектор выдаёт почти одинаковые рамки одной машины в одном кадре.
+      Entry duplicate = null;
+      Entry known = aliases.get(o.track);
+      for (Entry e : used) {
+        if (e.box == null || e.box.overlap(o.box) < .80f || Long.bitCount(e.hash ^ o.hash) > 6)
+          continue;
+        if (!e.plate.isEmpty() && !o.plate.isEmpty() && !e.plate.equals(o.plate)) continue;
+        if (conflicting(e, o)) continue;
+        if (known != null
+            && known != e
+            && ((!known.plate.isEmpty() && !e.plate.isEmpty() && !known.plate.equals(e.plate))
+                || colorDistance(known.color, e.color) > 80
+                || (known.confirmed && e.confirmed && !known.model.equals(e.model)))) continue;
+        duplicate = e;
+        break;
+      }
+      if (duplicate != null) {
+        Entry old = aliases.get(o.track);
+        if (old != null && old != duplicate && !used.contains(old))
+          merge(
+              duplicate,
+              old,
+              !duplicate.plate.isEmpty()
+                  ? duplicate.plate
+                  : !o.plate.isEmpty() ? o.plate : old.plate);
+        duplicate.update(o, time);
+        aliases.put(o.track, duplicate);
+        result.add(duplicate);
+        continue;
+      }
       Entry plateMatch = null, trackMatch = null;
       if (!o.plate.isEmpty()) {
         for (Entry e : entries) {
           if (e.plate.equals(o.plate)) {
-            if (e.track != o.track && visible.contains(e.track) && e.box.overlap(o.box) < .60f) {
+            if (e.track != o.track
+                && (conflicting(e, o)
+                    || (visible.contains(e.track) && e.box.overlap(o.box) < .60f))) {
               // Один номер на двух удалённых рамках может быть ошибкой чтения.
               o =
                   new Observation(
@@ -104,7 +177,8 @@ final class SessionIndex {
                       o.hash,
                       o.quality,
                       o.features,
-                      o.firstSeen);
+                      o.firstSeen,
+                      o.correction);
               break;
             }
             if (used.contains(e) && e.box.overlap(o.box) < .60f) continue;
@@ -113,9 +187,18 @@ final class SessionIndex {
           }
         }
       }
+      Entry aliased = aliases.get(o.track);
+      if (aliased != null
+          && entries.contains(aliased)
+          && !used.contains(aliased)
+          && (!conflicting(aliased, o) || (aliased.track == o.track && o.correction))
+          && (o.plate.isEmpty() || aliased.plate.isEmpty() || aliased.plate.equals(o.plate)))
+        trackMatch = aliased;
       for (Entry e : entries)
-        if (!used.contains(e)
+        if (trackMatch == null
+            && !used.contains(e)
             && e.track == o.track
+            && (!conflicting(e, o) || o.correction)
             && (o.plate.isEmpty() || e.plate.isEmpty() || e.plate.equals(o.plate))) {
           trackMatch = e;
           break;
@@ -123,6 +206,7 @@ final class SessionIndex {
       if (plateMatch != null && used.contains(plateMatch)) {
         // Перекрывающиеся рамки одного номера в одном кадре считаем одной машиной.
         if (trackMatch != null && trackMatch != plateMatch) merge(plateMatch, trackMatch, o.plate);
+        aliases.put(o.track, plateMatch);
         result.add(plateMatch);
         continue;
       }
@@ -160,6 +244,7 @@ final class SessionIndex {
           if (trackMatch != null)
             merge(candidate, trackMatch, plate.isEmpty() ? candidate.plate : plate);
           candidate.update(o, time);
+          aliases.put(o.track, candidate);
           used.add(candidate);
           result.add(candidate);
           continue;
@@ -170,6 +255,7 @@ final class SessionIndex {
       for (Entry e : entries) {
         if (used.contains(e)) continue;
         if (!o.plate.isEmpty() && !e.plate.isEmpty() && !o.plate.equals(e.plate)) continue;
+        if (conflicting(e, o) && !(e.track == o.track && o.correction)) continue;
         double score = 0;
         if (!o.plate.isEmpty() && o.plate.equals(e.plate)) {
           score = 4;
@@ -203,6 +289,7 @@ final class SessionIndex {
         entries.add(best);
       }
       best.update(o, time);
+      aliases.put(o.track, best);
       used.add(best);
       result.add(best);
     }
@@ -214,6 +301,7 @@ final class SessionIndex {
     keep.first = Math.min(keep.first, remove.first);
     if (useRemovedImage) {
       keep.quality = remove.quality;
+      keep.image = remove.imageName();
       keep.color = remove.color;
       keep.hash = remove.hash;
     }
@@ -225,6 +313,8 @@ final class SessionIndex {
     }
     keep.plate = plate;
     entries.remove(remove);
+    for (java.util.Map.Entry<Integer, Entry> alias : aliases.entrySet())
+      if (alias.getValue() == remove) alias.setValue(keep);
     merges.add(new Merge(keep.id, remove.id, useRemovedImage));
   }
 
@@ -251,6 +341,11 @@ final class SessionIndex {
     cars.remove(b);
     cars.sort(java.util.Comparator.comparingLong(e -> e.first));
     return true;
+  }
+
+  private static boolean conflicting(Entry e, Observation o) {
+    return colorDistance(e.color, o.color) > 80
+        || (e.confirmed && o.confirmed && !e.model.equals(o.model));
   }
 
   private static boolean sameAppearance(Entry e, Observation o) {

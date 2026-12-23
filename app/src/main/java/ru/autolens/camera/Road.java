@@ -54,6 +54,51 @@ final class Road {
     return b.toString();
   }
 
+  // ML Kit иногда разделяет основной номер и регион на соседние строки.
+  static String joinedPlate(String left, String right) {
+    if (left.contains("?") || right.contains("?")) return "";
+    String main = left.toUpperCase(Locale.ROOT).replaceAll("[^A-ZА-Я0-9]", "");
+    String region = right.toUpperCase(Locale.ROOT).replaceAll("[^A-ZА-Я0-9]", "");
+    if (main.length() != 6 || !region.matches("[0-9]{2,3}(RUS|РУС)?")) return "";
+    if (region.endsWith("РУС")) region = region.substring(0, region.length() - 3);
+    return plate(main + region);
+  }
+
+  static boolean touchesTileEdge(Box b, boolean left, boolean top, boolean right, boolean bottom) {
+    return (left && b.l < .015f)
+        || (top && b.t < .015f)
+        || (right && b.r > .985f)
+        || (bottom && b.b > .985f);
+  }
+
+  // Кратковременные рамки не создают новую карточку, пока не закрепились.
+  static boolean persistentObservation(long now, long firstSeen, boolean confirmed, String plate) {
+    return confirmed
+        || (plate != null && !plate.isEmpty())
+        || (firstSeen > 0 && now >= firstSeen && now - firstSeen >= 250);
+  }
+
+  // Размер считается в пикселях исходного кадра после цифрового увеличения.
+  static boolean readableVehicle(Box b, int width, int height) {
+    int w = Math.round(b.r * width) - Math.round(b.l * width);
+    int h = Math.round(b.b * height) - Math.round(b.t * height);
+    return w >= 160 && h >= 80;
+  }
+
+  // Приблизительная яркость с выбранных точек кузова, не фотография и не координаты.
+  static int[] lightStats(int[] pixels, int count) {
+    if (count <= 0) return new int[] {-1, -1, -1};
+    long sum = 0;
+    int dark = 0, bright = 0;
+    for (int i = 0; i < count; i++) {
+      int p = pixels[i], l = ((p >> 16 & 255) * 3 + (p >> 8 & 255) * 6 + (p & 255)) / 10;
+      sum += l;
+      if (l < 32) dark++;
+      if (l > 245) bright++;
+    }
+    return new int[] {(int) (sum / count), dark * 100 / count, bright * 100 / count};
+  }
+
   static int ocrCoordinate(int position, int offset, int size, int inputSize) {
     if (inputSize <= 0) throw new IllegalArgumentException("Размер изображения");
     return Math.round(offset + position * (size / (float) inputSize));
@@ -100,6 +145,46 @@ final class Road {
     Box offset(float x, float y) {
       return new Box(l + x, t + y, r + x, b + y);
     }
+  }
+
+  static final class Detection {
+    final Box box;
+    final float confidence;
+
+    Detection(Box box, float confidence) {
+      this.box = box;
+      this.confidence = confidence;
+    }
+  }
+
+  // Не подавляем соседние машины только из-за частичного перекрытия.
+  static boolean duplicateBox(Box a, Box b) {
+    if (a.area() <= 0 || b.area() <= 0) return false;
+    if (a.overlap(b) >= .45f) return true;
+    float intersect =
+        Math.max(0, Math.min(a.r, b.r) - Math.max(a.l, b.l))
+            * Math.max(0, Math.min(a.b, b.b) - Math.max(a.t, b.t));
+    float smaller = Math.min(a.area(), b.area()), larger = Math.max(a.area(), b.area());
+    float dx = Math.abs(a.x() - b.x()) / Math.max(a.r - a.l, b.r - b.l);
+    float dy = Math.abs(a.y() - b.y()) / Math.max(a.b - a.t, b.b - b.t);
+    return intersect / smaller >= .90f && smaller / larger >= .55f && dx < .18f && dy < .18f;
+  }
+
+  static List<Box> distinctDetections(List<Detection> detections, int limit) {
+    ArrayList<Detection> sorted = new ArrayList<>(detections);
+    sorted.sort((a, b) -> Float.compare(b.confidence, a.confidence));
+    ArrayList<Box> accepted = new ArrayList<>();
+    for (Detection d : sorted) {
+      boolean duplicate = false;
+      for (Box old : accepted)
+        if (duplicateBox(old, d.box)) {
+          duplicate = true;
+          break;
+        }
+      if (!duplicate) accepted.add(d.box);
+    }
+    accepted.sort((a, b) -> Float.compare(b.area(), a.area()));
+    return new ArrayList<>(accepted.subList(0, Math.min(limit, accepted.size())));
   }
 
   static final class Track {
@@ -172,6 +257,58 @@ final class Road {
       tracks.clear();
     }
 
+    // Находим совместное назначение рамок с максимальной суммой совпадений.
+    // Дополнительные пустые столбцы позволяют оставить трек без пары.
+    static int[] assignment(float[][] scores, int count) {
+      int n = scores.length, m = count + n;
+      int[] result = new int[n];
+      Arrays.fill(result, -1);
+      if (n == 0 || count == 0) return result;
+      double[] u = new double[n + 1], v = new double[m + 1];
+      int[] p = new int[m + 1], way = new int[m + 1];
+      for (int row = 1; row <= n; row++) {
+        p[0] = row;
+        int j0 = 0;
+        double[] min = new double[m + 1];
+        Arrays.fill(min, Double.POSITIVE_INFINITY);
+        boolean[] used = new boolean[m + 1];
+        do {
+          used[j0] = true;
+          int i0 = p[j0], j1 = 0;
+          double delta = Double.POSITIVE_INFINITY;
+          for (int j = 1; j <= m; j++)
+            if (!used[j]) {
+              float score = j <= count ? scores[i0 - 1][j - 1] : 0;
+              double cost = score > .24f ? -score : 0;
+              double current = cost - u[i0] - v[j];
+              if (current < min[j]) {
+                min[j] = current;
+                way[j] = j0;
+              }
+              if (min[j] < delta) {
+                delta = min[j];
+                j1 = j;
+              }
+            }
+          for (int j = 0; j <= m; j++) {
+            if (used[j]) {
+              u[p[j]] += delta;
+              v[j] -= delta;
+            } else min[j] -= delta;
+          }
+          j0 = j1;
+        } while (p[j0] != 0);
+        do {
+          int j1 = way[j0];
+          p[j0] = p[j1];
+          j0 = j1;
+        } while (j0 != 0);
+      }
+      for (int j = 1; j <= count; j++)
+        if (p[j] > 0 && scores[p[j] - 1][j - 1] > .24f) result[p[j] - 1] = j - 1;
+      return result;
+    }
+
     List<Track> update(List<Box> boxes, long now, boolean photo) {
       float[][] scores = new float[tracks.size()][boxes.size()];
       for (int i = 0; i < tracks.size(); i++) {
@@ -186,22 +323,12 @@ final class Road {
 
       Set<Track> matched = new HashSet<>();
       boolean[] used = new boolean[boxes.size()];
-      while (true) {
-        float best = .24f;
-        int trackIndex = -1, boxIndex = -1;
-        for (int i = 0; i < tracks.size(); i++) {
-          if (matched.contains(tracks.get(i))) continue;
-          for (int j = 0; j < boxes.size(); j++) {
-            if (!used[j] && scores[i][j] > best) {
-              best = scores[i][j];
-              trackIndex = i;
-              boxIndex = j;
-            }
-          }
-        }
-        if (trackIndex < 0) break;
-        Track track = tracks.get(trackIndex);
-        Box box = boxes.get(boxIndex);
+      int[] pairs = assignment(scores, boxes.size());
+      for (int i = 0; i < pairs.length; i++) {
+        int j = pairs[i];
+        if (j < 0) continue;
+        Track track = tracks.get(i);
+        Box box = boxes.get(j);
         long dt = Math.max(1, now - track.seenAt);
         track.speedX = .5f * track.speedX + .5f * (box.x() - track.box.x()) / dt;
         track.speedY = .5f * track.speedY + .5f * (box.y() - track.box.y()) / dt;
@@ -210,7 +337,7 @@ final class Road {
         track.hits++;
         track.misses = 0;
         matched.add(track);
-        used[boxIndex] = true;
+        used[j] = true;
       }
 
       ArrayList<Track> next = new ArrayList<>();

@@ -156,7 +156,7 @@ final class Vision implements AutoCloseable {
   }
 
   // Подгоняем кадр или его часть под вход сети. Возвращаем рамки в координатах всего кадра.
-  private void detectRegion(Bitmap im, Rect region, List<Box> found) {
+  private void detectRegion(Bitmap im, Rect region, List<Detection> found) {
     int w = region.width(), h = region.height();
     float ratio = Math.min(1.38f, Math.max(1 / 1.38f, w / (float) h));
     float dx = 160 * (1 - Math.min(1, w / (h * ratio))),
@@ -184,8 +184,12 @@ final class Vision implements AutoCloseable {
               Math.max(0, (b[0] * 320 - dy) / (320 - 2 * dy)),
               Math.min(1, (b[3] * 320 - dx) / (320 - 2 * dx)),
               Math.min(1, (b[2] * 320 - dy) / (320 - 2 * dy)));
-      if ((region.top > 0 && rect.t < .015f) || (region.bottom < im.getHeight() && rect.b > .985f))
-        continue;
+      if (touchesTileEdge(
+          rect,
+          region.left > 0,
+          region.top > 0,
+          region.right < im.getWidth(),
+          region.bottom < im.getHeight())) continue;
       rect =
           new Box(
               (region.left + rect.l * w) / im.getWidth(),
@@ -195,32 +199,32 @@ final class Vision implements AutoCloseable {
       if (rect.r - rect.l < .055f
           || rect.b - rect.t < .032f
           || rect.area() < .0035f
-          || dashboard(rect)) continue;
-      boolean duplicate = false;
-      for (Box prev : found)
-        if (rect.overlap(prev) > .45f) {
-          duplicate = true;
-          break;
-        }
-      if (!duplicate) found.add(rect);
+          || dashboard(rect)
+          || !readableVehicle(rect, im.getWidth(), im.getHeight())) continue;
+      found.add(new Detection(rect, conf[0][i]));
     }
   }
 
   private boolean lowerRegion;
+  private int regionFrame;
 
   private List<Box> detect(Bitmap image, boolean photo) {
     int w = image.getWidth(), h = image.getHeight();
-    ArrayList<Box> found = new ArrayList<>();
+    ArrayList<Detection> found = new ArrayList<>();
     detectRegion(image, new Rect(0, 0, w, h), found);
-    if (found.size() <= 2 && h >= w) {
-      int height = Math.round(h * .66f);
-      // На дальнем плане проверяем увеличенную часть кадра.
-      if (photo || !lowerRegion) detectRegion(image, new Rect(0, 0, w, height), found);
-      if (photo || lowerRegion) detectRegion(image, new Rect(0, h - height, w, h), found);
+    if (photo || distinctDetections(found, 12).size() <= 2 || ++regionFrame % 3 == 0) {
+      if (h >= w) {
+        int height = Math.round(h * .66f);
+        if (photo || !lowerRegion) detectRegion(image, new Rect(0, 0, w, height), found);
+        if (photo || lowerRegion) detectRegion(image, new Rect(0, h - height, w, h), found);
+      } else {
+        int width = Math.round(w * .66f);
+        if (photo || !lowerRegion) detectRegion(image, new Rect(0, 0, width, h), found);
+        if (photo || lowerRegion) detectRegion(image, new Rect(w - width, 0, w, h), found);
+      }
       lowerRegion = !lowerRegion;
     }
-    found.sort((a, b) -> Float.compare(b.area(), a.area()));
-    return new ArrayList<>(found.subList(0, Math.min(12, found.size())));
+    return distinctDetections(found, 12);
   }
 
   // Из каждой машины получаем 1024 числа, описывающих внешний вид.
@@ -400,21 +404,20 @@ final class Vision implements AutoCloseable {
       String value = plate(line.getText());
       Rect r = line.getBoundingBox();
       // Если область прочитана отдельно, берём только соседние цифры справа.
-      if (r != null && value.isEmpty() && line.getText().replace(" ", "").length() == 6) {
+      if (r != null && value.isEmpty()) {
         for (Text.Line part : lines) {
           Rect right = part.getBoundingBox();
-          if (right == null || !part.getText().matches("[0-9]{2,3}")) continue;
+          if (right == null) continue;
+          String joined = joinedPlate(line.getText(), part.getText());
+          if (joined.isEmpty()) continue;
           int gap = right.left - r.right;
           if (gap < -.1f * r.width()
               || gap > .24f * r.width()
               || Math.abs(right.centerY() - r.centerY()) > .6f * r.height()) continue;
-          String joined = plate(line.getText() + part.getText());
-          if (!joined.isEmpty()) {
-            value = joined;
-            r = new Rect(r);
-            r.union(right);
-            break;
-          }
+          value = joined;
+          r = new Rect(r);
+          r.union(right);
+          break;
         }
       }
       if (value.isEmpty() || r == null) continue;
@@ -478,7 +481,7 @@ final class Vision implements AutoCloseable {
           && (photo || track.number.isEmpty())
           && (track.box.r - track.box.l) * image.getWidth() >= 60) snapshots.add(new Result(track));
     }
-    if (snapshots.isEmpty() || (!photo && (pendingText != null || now - lastRead < 750))) return;
+    if (snapshots.isEmpty() || (!photo && (pendingText != null || now - lastRead < 500))) return;
     if (photo) {
       try {
         Text text =
@@ -539,7 +542,7 @@ final class Vision implements AutoCloseable {
     final int id;
     final String plate;
     final Spec spec;
-    final boolean confirmed, observed;
+    final boolean confirmed, observed, correction;
     final float[] features;
     final long firstSeen;
 
@@ -551,6 +554,7 @@ final class Vision implements AutoCloseable {
       id = t.id;
       plate = t.number;
       confirmed = t.manual != null;
+      correction = false;
       spec = confirmed ? t.manual : t.guess;
     }
 
@@ -562,10 +566,15 @@ final class Vision implements AutoCloseable {
       id = old.id;
       plate = old.plate;
       confirmed = old.confirmed;
+      correction = old.correction;
       spec = old.spec;
     }
 
     Result(Result old, Spec s, String p) {
+      this(old, s, p, false);
+    }
+
+    Result(Result old, Spec s, String p, boolean correction) {
       box = old.box;
       observed = old.observed;
       features = old.features;
@@ -573,6 +582,7 @@ final class Vision implements AutoCloseable {
       id = old.id;
       plate = p;
       confirmed = true;
+      this.correction = correction;
       spec = s;
     }
   }

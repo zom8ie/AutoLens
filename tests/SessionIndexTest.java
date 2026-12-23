@@ -133,6 +133,114 @@ public class SessionIndexTest {
                 30100)
             != a);
     check(index.entries.size() == 3);
+    // Почти совпадающие рамки без номера и с одинаковым снимком — одна запись.
+    index = new SessionIndex();
+    two = index.accept(Arrays.asList(car(1, .1f, "", 0, 100), car(2, .105f, "", 0, 100)), 1000);
+    check(two.get(0) == two.get(1) && index.entries.size() == 1);
+    a = two.get(0);
+    check(one(index, car(1, .1f, "", 0, 100), 1100) == a);
+    check(one(index, car(2, .105f, "", 0, 100), 1200) == a);
+    // Совпадающие рамки не сливаются при явном различии внешности или номеров.
+    index = new SessionIndex();
+    two =
+        index.accept(
+            Arrays.asList(car(1, .1f, "", 0, 100), car(2, .105f, "", 0xffffffffffffffffL, 100)),
+            1000);
+    check(two.get(0) != two.get(1));
+    index = new SessionIndex();
+    two =
+        index.accept(
+            Arrays.asList(car(1, .1f, "А111АА 16", 0, 100), car(2, .105f, "В222ВВ 16", 0, 100)),
+            1000);
+    check(two.get(0) != two.get(1));
+    // Ошибка OCR не должна склеивать две разномастные машины и удалять снимок.
+    index = new SessionIndex();
+    SessionIndex.Observation red =
+        new SessionIndex.Observation(
+            1, box(.1f), "", "", "", "А111АА 16", false, 0xffd02020, 0, 100);
+    SessionIndex.Observation blue =
+        new SessionIndex.Observation(2, box(.6f), "", "", "", "", false, 0xff2020d0, 0, 200);
+    a = one(index, red, 1000);
+    b = one(index, blue, 20000);
+    check(a != b);
+    SessionIndex.Observation badOcr =
+        new SessionIndex.Observation(
+            2, box(.6f), "", "", "", "А111АА 16", false, 0xff2020d0, 0, 200);
+    check(one(index, badOcr, 20100) == b && index.entries.size() == 2 && index.merges.isEmpty());
+    check(b.plate.isEmpty() && a.plate.equals("А111АА 16"));
+    // Почти совпадающие рамки и hash не сливают явно разные цвета.
+    index = new SessionIndex();
+    SessionIndex.Observation red2 =
+        new SessionIndex.Observation(1, box(.1f), "", "", "", "", false, 0xffd02020, 0, 100);
+    SessionIndex.Observation blue2 =
+        new SessionIndex.Observation(2, box(.105f), "", "", "", "", false, 0xff2020d0, 0, 200);
+    two = index.accept(Arrays.asList(red2, blue2), 1000);
+    check(two.get(0) != two.get(1) && index.entries.size() == 2 && index.merges.isEmpty());
+    index = new SessionIndex();
+    red =
+        new SessionIndex.Observation(
+            1, box(.1f), "Lada", "", "", "", true, 0xffd02020, 0, 100, null, 900);
+    blue =
+        new SessionIndex.Observation(
+            2, box(.105f), "Toyota", "", "", "", true, 0xff2020d0, 0, 200, null, 1200);
+    a = one(index, red, 1000);
+    b = one(index, blue, 1300);
+    check(a != b && index.entries.size() == 2 && index.merges.isEmpty());
+    // ID ошибочно перешёл от синего автомобиля к красному с другим номером.
+    index = new SessionIndex();
+    red =
+        new SessionIndex.Observation(
+            1, box(.1f), "", "", "", "А111АА 16", false, 0xffd02020, 0, 100);
+    blue = new SessionIndex.Observation(2, box(.6f), "", "", "", "", false, 0xff2020d0, 0, 200);
+    a = one(index, red, 1000);
+    b = one(index, blue, 20000);
+    SessionIndex.Observation idSwap =
+        new SessionIndex.Observation(
+            2, box(.1f), "", "", "", "А111АА 16", false, 0xffd02020, 0, 150);
+    check(one(index, idSwap, 20100) == a && index.entries.size() == 2 && index.merges.isEmpty());
+    check(a.plate.equals("А111АА 16") && b.plate.isEmpty());
+    // Сменившийся ID не перезаписывает прежний объект без ручного исправления.
+    index = new SessionIndex();
+    red = new SessionIndex.Observation(7, box(.1f), "Lada", "", "", "", true, 0xffd02020, 0, 100);
+    blue =
+        new SessionIndex.Observation(7, box(.1f), "Toyota", "", "", "", true, 0xff2020d0, 0, 200);
+    a = one(index, red, 1000);
+    b = one(index, blue, 1300);
+    check(a != b && index.entries.size() == 2 && index.merges.isEmpty());
+    // Явное исправление пользователем обновляет карточку вместо создания новой.
+    index = new SessionIndex();
+    a = one(index, red, 1000);
+    SessionIndex.Observation correction =
+        new SessionIndex.Observation(
+            7, box(.1f), "Toyota", "", "", "", true, 0xff2020d0, 0, 200, null, 900, true);
+    check(
+        one(index, correction, 1300) == a && index.entries.size() == 1 && a.model.equals("Toyota"));
+    // Явное исправление номера меняет старую запись, включая очистку номера.
+    index = new SessionIndex();
+    a = one(index, car(10, .1f, "А111АА 16", 0, 100), 1000);
+    SessionIndex.Observation fixNumber =
+        new SessionIndex.Observation(
+            10,
+            box(.1f),
+            "Zeekr",
+            "300",
+            "полный",
+            "В222ВВ 16",
+            true,
+            0xff888888,
+            0,
+            100,
+            null,
+            900,
+            true);
+    check(
+        one(index, fixNumber, 1100) == a
+            && a.plate.equals("В222ВВ 16")
+            && index.entries.size() == 1);
+    SessionIndex.Observation clearNumber =
+        new SessionIndex.Observation(
+            10, box(.1f), "Zeekr", "300", "полный", "", true, 0xff888888, 0, 100, null, 900, true);
+    check(one(index, clearNumber, 1200) == a && a.plate.isEmpty() && index.entries.size() == 1);
     System.out.println("SessionIndex: " + cases + " проверок");
   }
 }
